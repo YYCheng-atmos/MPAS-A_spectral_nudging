@@ -3,7 +3,21 @@
 This branch ports [Yiyuan Cheng's spectralnug v1.1 patch plus the coefficient module](https://github.com/YYCheng-atmos/MPAS-A_spectral_nudging/commit/ab291d4199a2b2f2d5debc3de131fc768009a44e) from MPAS-A v8.2.2 to [MPAS v8.4.2](https://github.com/MPAS-Dev/MPAS-Model/releases/tag/v8.4.2). It preserves the original FDDA analysis nudging by Bullock Jr. et al. (2018) and the diffusion filter based on Grooms et al. (2021) and Loose et al. (2022).
 
 > **Compatibility baseline for review. Do not use this revision for LES production.**
-> The inherited diffusion code computes a filtered work array but leaves the tendencies used by dynamics unfiltered. This affects both `gaussian` and `taper`. The first stencil and wind transfer to edges lack halo exchanges. OpenMP calls into MPI from a parallel loop. A physics-free run may skip nudging entirely. The configuration examples below document the interface only.
+> The inherited diffusion code computes a filtered work array but leaves the tendencies used by dynamics unfiltered. This affects both `gaussian` and `taper`. The first stencil and wind transfer to edges lack halo exchanges. OpenMP calls into MPI from a parallel loop. A physics-free run can skip nudging entirely. The configuration examples below document the interface only.
+
+### What has been tested
+
+The overlay at [65682ac](https://github.com/YYCheng-atmos/MPAS-A_spectral_nudging/commit/65682ac387d3be087e449d7a70c1f4697957c8d2) built with GNU Fortran 11.3, Open MPI 4.1.2 and SMIOL. Make builds covered both atmosphere and init_atmosphere in single precision with OpenMP. CMake also built atmosphere in double precision without OpenMP.
+
+An eight-step dry baroclinic wave test used 162 spherical cells, 26 levels and synthetic wind targets every four seconds. This coarse mesh exercises the LES code path with `3d_smagorinsky`. It cannot establish LES accuracy. With one thread and the `mpas_dmpar` backend for multiple ranks, eight output fields matched the unpatched model exactly when nudging was off, comparing like-for-like decompositions at 1, 2 and 4 ranks.
+
+The following checks failed with nudging enabled.
+
+- With `config_physics_suite='none'` and all conventional schemes off, the model read targets but never called FDDA. Enabling Kessler microphysics without a PBL scheme exposed an invalid `kpbl` access in a bounds-checked run.
+- With YSU, Monin–Obukhov and Kessler active, switching between no filter, Gaussian and taper changed the filter workspace but left the three wind tendency fields and eight prognostic or diagnostic fields identical. At the first nonzero forcing step, cell wind tendencies agreed across ranks. Edge tendencies differed from a single rank on all 48 partition edges with two ranks and all 125 partition edges with four ranks. Interior edges matched.
+- At a 0.5 s timestep the forcing window failed to advance. Restarting three seconds into a four-second window reset the interpolation fraction to zero.
+
+There were also failures in the unpatched model. On this small case with conventional physics off, the default `mpas_halo` backend intermittently requested invalid buffer sizes for inactive physics fields. Two ranks with two threads using `mpas_dmpar` timed out in both builds. The dry test with PBL enabled also showed rank-dependent background winds in the unpatched model. Use the isolated tendency comparisons above when diagnosing FDDA.
 
 ## 1. Installation as a minimal patch
 
