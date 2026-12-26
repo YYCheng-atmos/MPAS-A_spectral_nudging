@@ -1,222 +1,116 @@
 # MPAS-A spectral nudging for MPAS v8.4.2
 
-This branch ports [Yiyuan Cheng's spectralnug v1.1 patch plus the coefficient module](https://github.com/YYCheng-atmos/MPAS-A_spectral_nudging/commit/ab291d4199a2b2f2d5debc3de131fc768009a44e) from MPAS-A v8.2.2 to [MPAS v8.4.2](https://github.com/MPAS-Dev/MPAS-Model/releases/tag/v8.4.2). It preserves the original FDDA analysis nudging by Bullock Jr. et al. (2018) and the diffusion filter based on Grooms et al. (2021) and Loose et al. (2022).
+This research branch extends [Yiyuan Cheng's original patch](https://github.com/YYCheng-atmos/MPAS-A_spectral_nudging/commit/ab291d4199a2b2f2d5debc3de131fc768009a44e) with distributed diffusion filtering, corrected wind projection and a horizontal-mean option for LES. The [initial port](https://github.com/YYCheng-atmos/MPAS-A_spectral_nudging/commit/65682ac387d3be087e449d7a70c1f4697957c8d2) retains the earlier behavior, including a missing write-back of filtered tendencies.
 
-> **Compatibility baseline for review. Do not use this revision for LES production.**
-> The inherited diffusion code computes a filtered work array but leaves the tendencies used by dynamics unfiltered. This affects both `gaussian` and `taper`. The first stencil and wind transfer to edges lack halo exchanges. OpenMP calls into MPI from a parallel loop. A physics-free run can skip nudging entirely. The configuration examples below document the interface only.
+## Install
 
-### What has been tested
-
-The overlay at [65682ac](https://github.com/YYCheng-atmos/MPAS-A_spectral_nudging/commit/65682ac387d3be087e449d7a70c1f4697957c8d2) built with GNU Fortran 11.3, Open MPI 4.1.2 and SMIOL. Make builds covered both atmosphere and init_atmosphere in single precision with OpenMP. CMake also built atmosphere in double precision without OpenMP.
-
-An eight-step dry baroclinic wave test used 162 spherical cells, 26 levels and synthetic wind targets every four seconds. This coarse mesh exercises the LES code path with `3d_smagorinsky`. It cannot establish LES accuracy. With one thread and the `mpas_dmpar` backend for multiple ranks, eight output fields matched the unpatched model exactly when nudging was off, comparing like-for-like decompositions at 1, 2 and 4 ranks.
-
-The following checks failed with nudging enabled.
-
-- With `config_physics_suite='none'` and all conventional schemes off, the model read targets but never called FDDA. Enabling Kessler microphysics without a PBL scheme exposed an invalid `kpbl` access in a bounds-checked run.
-- With YSU, Monin–Obukhov and Kessler active, switching between no filter, Gaussian and taper changed the filter workspace but left the three wind tendency fields and eight prognostic or diagnostic fields identical. At the first nonzero forcing step, cell wind tendencies agreed across ranks. Edge tendencies differed from a single rank on all 48 partition edges with two ranks and all 125 partition edges with four ranks. Interior edges matched.
-- At a 0.5 s timestep the forcing window failed to advance. Restarting three seconds into a four-second window reset the interpolation fraction to zero.
-
-There were also failures in the unpatched model. On this small case with conventional physics off, the default `mpas_halo` backend intermittently requested invalid buffer sizes for inactive physics fields. Two ranks with two threads using `mpas_dmpar` timed out in both builds. The dry test with PBL enabled also showed rank-dependent background winds in the unpatched model. Use the isolated tendency comparisons above when diagnosing FDDA.
-
-## 1. Installation as a minimal patch
-
-Start from a clean copy of tag `v8.4.2` (commit `f34984b2c89353cf31c235b08d3b4acd96b37bb3`). From the patch directory, run
+Start with a **clean** [v8.4.2 tree](https://github.com/MPAS-Dev/MPAS-Model/tree/f34984b2c89353cf31c235b08d3b4acd96b37bb3). Older overlays replaced `mpas_atmphys_driver.F`. This version requires the upstream driver.
 
 ```bash
 git clone --depth 1 --branch v8.4.2 https://github.com/MPAS-Dev/MPAS-Model.git ../MPAS-Model-8.4.2
 cp -R src/. ../MPAS-Model-8.4.2/src/
 cd ../MPAS-Model-8.4.2
-# Use the compiler target and library environment for your installation.
-make -j 4 gfortran CORE=atmosphere
+make -j 4 gfortran CORE=atmosphere OPENMP=true
 ```
 
-Only the files under `src/` are part of the overlay. Retain upstream dependencies, lookup tables, licenses and build instructions. Rebuild `init_atmosphere` in a separate patched tree if preparing targets with the extra reconstructed wind fields. The patch retains the upstream v8.4.2 defaults, including four dynamics substeps.
+Use the upstream dependencies, libraries and runtime tables for your compiler. Build with physics support even for `config_physics_suite='none'`. Build `init_atmosphere` separately with this overlay for reconstructed wind output. Use one local block per MPI rank. FDDA defaults to off. Omit the input stream for free runs.
 
-Nudging defaults to `off`. The generated default input files are unchanged. To enable it, add a `&nudging` group and a single `fdda` input stream as described below. Omit that stream for free runs. Each target file must provide `th_fdda_new`, `qv_fdda_new`, `u_fdda_new`, and `v_fdda_new` on the model mesh and vertical levels.
+## Choose the horizontal constraint
 
-## 2. Main features
+FDDA interpolates each target in time, subtracts the instantaneous model field and multiplies by the relaxation rate in s⁻¹. It applies the horizontal operation to this tendency, then applies layer limits, height and regional weights once. Final wind tendencies are exchanged and projected to edge normals.
 
-**FDDA analysis nudging**
+| Use case | Horizontal operation |
+| --- | --- |
+| Flat, homogeneous periodic LES with reference profiles | Area-weighted mean error at each model level. A uniform tendency leaves horizontal fluctuations directly unforced. Changes in mean shear can still affect turbulence. |
+| Spatially varying flow or a refinement within a global mesh | Gaussian low-pass filter of the error. Choose scales supported by the reference data. |
+| Pointwise analysis nudging for comparison | Leave both `config_fdda_horizontal_mean` and `config_nudging_with_spatial_filter` false. |
 
-- Migrated from the MPAS-A v4.0 FDDA implementation of Bullock Jr. et al. (2018) to MPAS-A v8.2.2.
-- Adds analysis nudging tendencies in `physics_tend`.
-- Supports nudging for wind, temperature, and moisture fields.
-- Requires preprocessed FDDA target data. The target field at the current time and the next forcing time is needed because the nudging target is linearly interpolated in time.
+The mean covers the **whole domain before masking**. A regional mask cannot turn it into a regional mean. Over terrain, a model level can span different heights.
 
-For standard grid/analysis nudging, use:
+### Wind-only periodic example
 
-```fortran
-config_fdda_scheme = 'analysis'
-```
-
-The previous `scaled` option should no longer be selected through `config_fdda_scheme`; in v1.1 it is handled together with the regional mask logic.
-
-**Diffusion-based spatial filter**
-
-- Converts the filter kernel into repeated diffusion iterations.
-- Uses MPI halo exchanges, allowing filter scales much larger than the local grid spacing at relatively low communication cost.
-- Supports `taper` and `gaussian` diffusion-filter shapes.
-- Coefficients are computed following the GCM-Filters-style diffusion approximation.
-- Use one OpenMP thread for baseline diagnostics. Multiple MPI ranks may expose partition-dependent results.
-
-To enable scale-selective nudging with the diffusion filter:
-
-```fortran
-config_nudging_with_spatial_filter = true
-config_gaussian_filter             = false  ! deprecated direct distance-convolution filter
-config_diffusion_filter            = true
-```
-
-Example:
-
-```fortran
-config_filter_shape = 'taper'       ! or 'gaussian'
-config_filter_scale = 1000000.0     ! m
-config_n_steps      = 43
-```
-
-
-## 3. Diffusion type in v1.1
-
-Anisotropic diffusion
-
-The diffusion coefficient is scaled by `areaCell`, so the effective filtering scale varies with mesh resolution. Verify the discrete operator and its stability on the target mesh before use.
-
-```fortran
-config_fdda_diffusion_anisotropic = true
-config_areacellmax = 9126471680.0   ! m^2, maximum areaCell for the 92-25 km mesh
-```
-
-Isotropic diffusion
-
-```fortran
-config_fdda_diffusion_anisotropic = false
-```
-
-The isotropic option is available, but it has not yet been tested in long-term integrations.
-
-
-## 4. Nudging variables and vertical layers
-
-Basic nudging switches follow the MPAS-A FDDA-style namelist structure, for example:
-
-```fortran
-config_fdda_t         = true
-config_fdda_q         = true
-config_fdda_uv        = true
-config_fdda_uv_in_pbl = false
-config_fdda_t_coef    = 3.0e-4
-config_fdda_q_coef    = 3.0e-4
-config_fdda_uv_coef   = 3.0e-4
-config_fdda_int       = 21600.
-```
-
-Each variable uses an exclusive lower limit and an inclusive upper limit. A maximum of zero means no upper limit. The example selects layers 6 through 56. For example:
-
-```fortran
-config_fdda_uv_min_layer = 5
-config_fdda_uv_max_layer = 56
-```
-
-Use the corresponding `t`, `q`, and `uv` layer options as needed. Detailed namelist definitions are in:
-
-```text
-src/core_atmosphere/Registry.xml
-```
-
-
-## 5. Regional-mask nudging
-
-Set `config_fdda_region_mask = .true.` and choose `config_fdda_mask_type` from `scaled`, `circle`, `ellipse` or `box`. Outside the selected region, the nudging tendency is set to zero. The previous resolution-dependent `scaled` logic is also handled in this mask framework.
-
-Resolution-scaled range
-
-```fortran
-config_fdda_scale_min = 0.0
-config_fdda_scale_max = 100000.0
-```
-
-Circular mask
-
-```fortran
-config_fdda_mask_lon0   = 110.0
-config_fdda_mask_lat0   = 30.0
-config_fdda_mask_radius = 1500000.0
-```
-
-Elliptical mask
-
-```fortran
-config_fdda_mask_lon0      = 110.0
-config_fdda_mask_lat0      = 30.0
-config_fdda_mask_radius_x  = 1800000.0
-config_fdda_mask_radius_y  = 900000.0
-config_fdda_mask_rotation  = 30.0   ! degree, counterclockwise from local east
-```
-
-Latitude-longitude box
-
-```fortran
-config_fdda_mask_lon_min = 90.0
-config_fdda_mask_lon_max = 130.0   ! if smaller than lon_min, the box crosses the dateline
-config_fdda_mask_lat_min = 15.0
-config_fdda_mask_lat_max = 45.0
-```
-
-## 6. Example namelist block
-
-Historical VR92–25 km example with 56 vertical layers. Always set `config_dx_min` (metres) for the actual mesh and verify the stability bound. Use at least three diffusion steps to avoid invalid coefficient indexing. The approximation error also depends on the ratio of filter scale to mesh spacing. Do not reuse the default 92 km spacing or this step count for LES.
+Add this group to `namelist.atmosphere`. The three-hour relaxation time is independent of the six-hour input cadence. Temperature and moisture nudging otherwise default to true when analysis nudging is enabled.
 
 ```fortran
 &nudging
-config_fdda_scheme      = 'analysis'
-config_fdda_t           = true
-config_fdda_q           = true
-config_fdda_uv          = true
-config_fdda_uv_in_pbl   = false
-config_fdda_t_coef      = 3.0e-4
-config_fdda_q_coef      = 3.0e-4
-config_fdda_uv_coef     = 3.0e-4
-config_fdda_int         = 21600. ! The nudging files are updated every 6 hours.
-
-config_fdda_uv_min_layer = 5
-config_fdda_uv_max_layer = 56
-
-config_nudging_with_spatial_filter = true
-config_gaussian_filter             = false
-config_diffusion_filter            = true
-config_filter_shape                = 'taper'
-config_dx_min                     = 25000.0  ! illustrative only, verify on your mesh
-config_filter_scale                = 1000000.0
-config_n_steps                     = 43
-
-config_fdda_diffusion_anisotropic  = true
-config_areacellmax                 = 9126471680.0
+ config_fdda_scheme = 'analysis'
+ config_fdda_int = 21600.
+ config_fdda_uv = .true.
+ config_fdda_uv_coef = 9.25925926e-5
+ config_fdda_t = .false.
+ config_fdda_q = .false.
+ config_fdda_horizontal_mean = .true.
+ config_nudging_with_spatial_filter = .false.
+ config_diffusion_filter = .false.
+ config_fdda_uv_z_start = 0.
+ config_fdda_uv_z_full = 0.
 /
 ```
 
-The `streams.atmosphere` file should include:
+### Switch to scale-selective wind forcing
 
+Replace the corresponding settings in the same group. The 1 km length and degree 43 were tested on a periodic 100 m mesh. Choose both for your mesh and target.
+
+```fortran
+ config_fdda_horizontal_mean = .false.
+ config_nudging_with_spatial_filter = .true.
+ config_gaussian_filter = .false.
+ config_diffusion_filter = .true.
+ config_filter_shape = 'gaussian'
+ config_filter_scale = 1000.
+ config_dx_min = 0.
+ config_n_steps = 43
+ config_fdda_diffusion_anisotropic = .false.
+ config_fdda_uv_z_start = 200.
+ config_fdda_uv_z_full = 500.
 ```
-<immutable_stream name="fdda"
-                  type="input"
-                  filename_template="/path/to/your/nudging/target/FDDA_VR92-25km.$Y-$M-$D_$h.$m.$s.nc"
-                  filename_interval="input_interval"
-                  input_interval="6:00:00" />
+
+The direct-distance convolution has been removed. Enabling `config_gaussian_filter` stops the run with a migration message. `sigma_gaussianfilter` is accepted but unused. Mean and diffusion modes are mutually exclusive.
+
+## Supply time-dependent targets
+
+Add the immutable stream inside `<streams>` in `streams.atmosphere`. Set a fixed reference time aligned with the files, including on restart.
+
+```xml
+<immutable_stream name="fdda" type="input"
+    filename_template="FDDA.$Y-$M-$D_$h.$m.$s.nc"
+    reference_time="2010-10-23_00:00:00"
+    filename_interval="input_interval"
+    input_interval="06:00:00" />
 ```
 
-**For a 6-hour nudging interval, the target file read at 00:00:00 should contain the 06:00:00 target field. The nudging tendency is then linearly interpolated between 00:00:00 and 06:00:00. This is not an ideal design.**
+- Preserve the existing look-ahead convention. A record stamped **00 UTC contains the 06 UTC target**. The 06 UTC record contains the 12 UTC target.
+- Supply `u_fdda_new` and `v_fdda_new` (east and north on a sphere, X and Y on a plane, m/s), `th_fdda_new` (dry potential temperature, K) and `qv_fdda_new` (water vapor mixing ratio, kg/kg). NetCDF dimensions are `(Time, nCells, nVertLevels)` on the model mesh. Validate units, coordinates and custom missing-data codes before running.
+- Align cold start with a forcing time. The initial model state supplies the first left endpoint. Match `config_fdda_int` in seconds to the stream interval and use a shorter model step. Fractional steps and window crossings between steps are supported.
+- Restart with the **same active variables and schedule**. The restart file provides `*_fdda_old` and the stream reloads the right endpoint. Missing enabled arrays, nonfinite values and extreme fill values (absolute value ≥ 10³⁰) stop the run. Use a cold start when migrating from older code.
 
-## 7. Notes
+## Height and regional control
 
-- `config_gaussian_filter` refers to an older direct physical-distance convolution filter. It is retained only for testing and should normally be kept `false`.
-- The Gaussian diffusion kernel is selected with `config_filter_shape='gaussian'`. The older direct-distance option has different semantics and is unsuitable for distributed grids.
-- Some scripts for preparing FDDA target fields may still be workflow-dependent.
-- Please check `src/core_atmosphere/Registry.xml` for the complete and latest namelist definitions and variable input requirements.
+Use the same options independently for `uv`, `t` and `q`.
 
+- `config_fdda_uv_z_start` and `config_fdda_uv_z_full` use layer-center metres above ground. A half-cosine raises the weight from zero to one between these heights. Equal positive values give a step. Both zero apply full weight at every allowed height.
+- `config_fdda_uv_min_layer=5` and `config_fdda_uv_max_layer=56` select levels 6 through 56. An upper bound of zero removes that limit.
+- **LES ignores `*_in_pbl`**, warning on a requested exclusion. Use explicit heights to protect the surface layer. Legacy exclusion remains available for non-LES MYNN and YSU runs.
+- Enable `config_fdda_region_mask` and set `config_fdda_mask_type` to `circle`, `ellipse`, `box` or `scaled`. Geographic masks require a sphere. See [Registry.xml](src/core_atmosphere/Registry.xml) for locations, extents, rotation and transition widths. A scaled mask uses mean incident `dcEdge` and `config_fdda_scale_min/max` in metres. The legacy `config_fdda_scheme='scaled'` is supported.
+- A zero cell weight prevents local cell forcing. Both sides of a mask can contribute to the low-pass estimate. A shared edge averages the two final cell tendencies.
 
-## 8. Attribution
+## Interpreting the diffusion scale
+
+For the [Gaussian kernel](https://gcm-filters.readthedocs.io/en/latest/theory.html) on a uniform plane the amplitude response is `exp(−k²L²/24)`, where `L=config_filter_scale` in metres and `k` is angular wavenumber. The Gaussian standard deviation is `L/√12`. Half amplitude occurs near wavelength `1.54 L`. The alternative `'taper'` uses a cubic transition for `2 < kL < 2π`.
+
+The flux operator uses shared edge conductances, skips missing exterior neighbors and conserves the area integral before masking up to roundoff. The legacy `config_fdda_diffusion_anisotropic=.true.` selects variable diffusivity scaled by the mean area of each edge's two cells. Set `config_areacellmax=0.` to normalize by the global maximum. This changes the local effective filter length.
+
+Set `config_dx_min=0.` to derive a conservative spectral bound from the operator. A positive value can widen that bound. Specify `config_n_steps` of at least 3. Inspect the logged sampled gain and maximum absolute response error. The code corrects sampled negative gain before DC normalization, warns above 0.01 error and stops above 0.05. Rounding can leave tiny negative values. These checks do not establish a physically suitable cutoff. Each order costs one halo exchange per filtered component.
+
+## Validation and diagnostics
+
+The CPU tests used GNU Fortran 11.3, Open MPI 4.1.2 and SMIOL with single-precision Make/OpenMP debug and double-precision CMake builds. In short spherical runs, Gaussian FDDA matched across 1, 2 and 4 ranks, including partition edges. Split restarts matched continuous integrations. The overlay also fixes two upstream OpenMP behaviors affecting free runs, namely writes across thread slices and nested worksharing in the legacy halo backend.
+
+A 24 × 24 × 40 periodic case used 100 m horizontal spacing and 40 steps of 0.2 s with 3-D Smagorinsky dynamics. The two imposed long-wave tendency amplitudes were about 75% and 69% of pointwise nudging. Both short-wave responses were below 10⁻⁶. Peak edge tendency differences across decompositions were about 1.12 × 10⁻⁸ m/s². GPU offload, PIO and long production LES runs remain unverified.
+
+For a new case, output `rufddaten`, `rvfddaten`, `rufddaten_Edge`, `rthfddaten`, `rqvfddaten` and prognostic winds. Compare against a free integration and repeat with a second decomposition. The `filtered` array holds only the last filtered component before masks. Check spectra, fluxes and budgets before interpreting a change in the mean wind.
+
+## Attribution
 
 - **Base model:** MPAS-A v8.4.2, Copyright (c) LANS and UCAR, BSD 3-Clause style license.
 - **Nudging reference:** Bullock Jr. et al. (2018), MPAS-A v4.0 analysis nudging.
