@@ -170,7 +170,7 @@
  integer:: time_lev
  integer:: thread
 
- integer,pointer:: nThreads
+ integer,pointer:: nThreads, nCellsSolve
  integer,dimension(:),pointer:: cellSolveThreadStart, cellSolveThreadEnd
 
 !=================================================================================================================
@@ -385,15 +385,12 @@
       !$OMP END PARALLEL DO
    end if
    
-   !call to FDDA scheme within MPAS physics (not WRF physics) added by yycheng 2024.12.21 not sure how to parallel
-   if(config_fdda_scheme .ne. 'off') then
-      !$OMP PARALLEL DO
-      do thread=1,nThreads
-         time_lev = 1
-         call apply_fdda(domain,exchange_halo_group,xtime_s,block%configs,mesh,state,time_lev,fdda,diag,diag_physics,tend_physics, &
-         cellSolveThreadStart(thread),cellSolveThreadEnd(thread))
-      end do
-      !$OMP END PARALLEL DO
+   ! The recurrence shares whole-block arrays. Finish the physics loops
+   ! before the MPI thread exchanges the stencil input and final winds.
+   if (config_fdda_scheme /= 'off') then
+      call mpas_pool_get_dimension(block%dimensions, 'nCellsSolve', nCellsSolve)
+      call apply_fdda(domain,exchange_halo_group,xtime_s,block%configs,mesh,state,1,fdda,diag,diag_physics, &
+                      tend_physics,1,nCellsSolve)
    endif
 
     !deallocate arrays shared by all physics parameterizations:

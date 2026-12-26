@@ -1,6 +1,8 @@
 !==================================================================================================
  module mpas_atmphys_fdda
  use mpas_kind_types
+ use mpas_log, only: mpas_log_write
+ use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
  use mpas_derived_types
  use mpas_pool_routines
 
@@ -133,7 +135,7 @@
  real(kind=RKIND), dimension(3) :: center_xyz, cell_xyz
  real(kind=RKIND), dimension(:), allocatable :: fdda_region_mask
 
- integer :: i,k,filter_iCell,diffusion_step,filter_iEdge,cell1,cell2
+ integer :: i,k,filter_iCell,diffusion_step,filter_iEdge,cell1,cell2,pbl_top,ierr
 
  logical :: first_call = .true.
 !local parameters:
@@ -189,6 +191,9 @@
  call mpas_pool_get_config(configs,'config_fdda_mask_lat_max',config_fdda_mask_lat_max)
  call mpas_pool_get_config(configs,'config_fdda_mask_transition',config_fdda_mask_transition)
 
+ if (associated(domain%blocklist%next) .and. (fdda_uv .or. (nudging_with_spatial_filter .and. diffusion_filter))) &
+    call mpas_log_write('FDDA halo exchange requires one block per rank.', messageType=MPAS_LOG_CRIT)
+
  call mpas_pool_get_array(fdda,'qv_fdda_old',qv_fdda_old)
  call mpas_pool_get_array(fdda,'th_fdda_old',th_fdda_old)
  call mpas_pool_get_array(fdda,'u_fdda_old', u_fdda_old )
@@ -219,7 +224,17 @@
  call mpas_pool_get_array(mesh,'dvEdge',dvEdge)
  call mpas_pool_get_array(mesh,'invDcEdge',invDcEdge)
  call mpas_pool_get_array(mesh,'cellsOnEdge',cellsOnEdge)
- call mpas_pool_get_array(diag_physics,'kpbl',kpbl)
+ ! kpbl is inactive without a PBL scheme. Fortran need not short-circuit .or.
+ nullify(kpbl)
+ if ((fdda_uv .and. .not. fdda_uv_in_pbl) .or. (fdda_t .and. .not. fdda_t_in_pbl) .or. &
+     (fdda_q .and. .not. fdda_q_in_pbl)) then
+    call mpas_pool_get_array(diag_physics,'kpbl',kpbl)
+    if (.not. associated(kpbl)) then
+       call mpas_log_write('FDDA PBL exclusion requires kpbl.', messageType=MPAS_LOG_CRIT)
+    else if (size(kpbl) < ite) then
+       call mpas_log_write('FDDA PBL exclusion requires active kpbl.', messageType=MPAS_LOG_CRIT)
+    endif
+ endif
  call mpas_pool_get_array(diag,'uReconstructZonal'     ,u)
  call mpas_pool_get_array(diag,'uReconstructMeridional',v)
  
@@ -323,11 +338,13 @@
  next_tfrac = mod(xtime_s+config_dt,fdda_int)/fdda_int
  call mpas_log_write('----- check in tfrac = $r', realArgs=(/tfrac/))
  call mpas_log_write('----- check in next tfrac = $r', realArgs=(/next_tfrac/))
+ pbl_top = 0
  fdda_select: select case(fdda_scheme)
 
     case ("scaled")
 
        DO i=its,ite
+          if (associated(kpbl)) pbl_top = kpbl(i)
 
           if (config_fdda_region_mask .and. trim(config_fdda_mask_type) == "scaled") then
              sfac = 1.0_RKIND
@@ -341,7 +358,7 @@
          theta_p = theta_m(k,i)
          
          if (fdda_t .and. fdda_layer_enabled(k, fdda_t_min_layer, fdda_t_max_layer) .and. &
-             (fdda_t_in_pbl .or. k.gt.kpbl(i))) then
+             (fdda_t_in_pbl .or. k.gt.pbl_top)) then
             t_target = (1.0-tfrac)*th_fdda_old(k,i)+tfrac*th_fdda_new(k,i)
             rthfddaten(k,i) = fdda_t_coef * ( t_target - theta_p ) * sfac
          else
@@ -349,7 +366,7 @@
             endif
             
             if (fdda_q .and. fdda_layer_enabled(k, fdda_q_min_layer, fdda_q_max_layer) .and. &
-                (fdda_q_in_pbl .or. k.gt.kpbl(i))) then
+                (fdda_q_in_pbl .or. k.gt.pbl_top)) then
                q_target = (1.0-tfrac)*qv_fdda_old(k,i)+tfrac*qv_fdda_new(k,i)
                rqvfddaten(k,i) = fdda_q_coef * ( q_target - qv(k,i) ) * sfac
             else
@@ -357,7 +374,7 @@
             endif
             
             if (fdda_uv .and. fdda_layer_enabled(k, fdda_uv_min_layer, fdda_uv_max_layer) .and. &
-                (fdda_uv_in_pbl .or. k.gt.kpbl(i))) then
+                (fdda_uv_in_pbl .or. k.gt.pbl_top)) then
                u_target = (1.0-tfrac)*u_fdda_old(k,i)+tfrac*u_fdda_new(k,i)
                rufddaten(k,i) = fdda_uv_coef * ( u_target - u(k,i) ) * sfac
                v_target = (1.0-tfrac)*v_fdda_old(k,i)+tfrac*v_fdda_new(k,i)
@@ -373,6 +390,7 @@
       case("analysis")
          
          DO i=its,ite
+            if (associated(kpbl)) pbl_top = kpbl(i)
             DO k=kts,kte
                
           ! Theta_m is already the moisture potential temperature, don't add rvrd to theta_p or it will cause instability
@@ -380,7 +398,7 @@
           theta_p = theta_m(k,i)
 
           if (fdda_t .and. fdda_layer_enabled(k, fdda_t_min_layer, fdda_t_max_layer) .and. &
-              (fdda_t_in_pbl .or. k.gt.kpbl(i))) then
+              (fdda_t_in_pbl .or. k.gt.pbl_top)) then
              t_target = (1.0-tfrac)*th_fdda_old(k,i)+tfrac*th_fdda_new(k,i)
              rthfddaten(k,i) = fdda_t_coef * ( t_target - theta_p )
           else
@@ -388,7 +406,7 @@
           endif
 
           if (fdda_q .and. fdda_layer_enabled(k, fdda_q_min_layer, fdda_q_max_layer) .and. &
-              (fdda_q_in_pbl .or. k.gt.kpbl(i))) then
+              (fdda_q_in_pbl .or. k.gt.pbl_top)) then
              q_target = (1.0-tfrac)*qv_fdda_old(k,i)+tfrac*qv_fdda_new(k,i)
              rqvfddaten(k,i) = fdda_q_coef * ( q_target - qv(k,i) )
           else
@@ -396,7 +414,7 @@
           endif
 
           if (fdda_uv .and. fdda_layer_enabled(k, fdda_uv_min_layer, fdda_uv_max_layer) .and. &
-              (fdda_uv_in_pbl .or. k.gt.kpbl(i))) then
+              (fdda_uv_in_pbl .or. k.gt.pbl_top)) then
              u_target = (1.0-tfrac)*u_fdda_old(k,i)+tfrac*u_fdda_new(k,i)
              rufddaten(k,i) = fdda_uv_coef * ( u_target - u(k,i) )
              v_target = (1.0-tfrac)*v_fdda_old(k,i)+tfrac*v_fdda_new(k,i)
@@ -466,6 +484,11 @@ if (nudging_with_spatial_filter) then
       ! is scaled by Cell area to keep a similar filter scale across variable-resolution meshes.
       
 
+      if (n_steps < 3 .or. dx_min <= 0 .or. filter_scale <= 0 .or. &
+          (diffusion_filter_anisotropic .and. areacellmax <= 0)) &
+         call mpas_log_write('FDDA diffusion requires at least 3 steps and positive scales.', messageType=MPAS_LOG_CRIT)
+      if (filter_shape /= 'taper' .and. filter_shape /= 'gaussian') &
+         call mpas_log_write('FDDA diffusion requires taper or gaussian.', messageType=MPAS_LOG_CRIT)
       allocate(p_dfilter(n_steps+1))
 
       call compute_filter_coefficients(n_steps, filter_scale, dx_min, filter_shape, p_dfilter)
@@ -526,6 +549,21 @@ if (nudging_with_spatial_filter) then
       endif
 
       deallocate(p_dfilter)
+
+      ! A neighboring column can have a lower PBL top. Restore the local
+      ! exclusion after filtering, before applying the regional weight.
+      if (associated(kpbl)) then
+         do i=its,ite
+            pbl_top = min(kte,kpbl(i))
+            if (pbl_top < kts) cycle
+            if (fdda_uv .and. .not. fdda_uv_in_pbl) then
+               rufddaten(kts:pbl_top,i) = 0._RKIND
+               rvfddaten(kts:pbl_top,i) = 0._RKIND
+            endif
+            if (fdda_t .and. .not. fdda_t_in_pbl) rthfddaten(kts:pbl_top,i) = 0._RKIND
+            if (fdda_q .and. .not. fdda_q_in_pbl) rqvfddaten(kts:pbl_top,i) = 0._RKIND
+         enddo
+      endif
    endif
 endif
 
@@ -543,6 +581,12 @@ if (config_fdda_region_mask) then
    endif
 endif
 
+
+! Edge projection reads the final tendencies from both adjacent cells.
+ if (fdda_uv) then
+    call exchange_halo_group(domain, 'physics:uvfddaten', ierr)
+    if (ierr /= 0) call mpas_log_write('FDDA wind exchange failed.', messageType=MPAS_LOG_CRIT)
+ endif
 
 !check to see if this is the last time step within the current FDDA target data interval and 
 !if so, save the current "new" targets as the "old" targets for the next time step
@@ -742,8 +786,8 @@ subroutine apply_diffusion_based_filter(domain, exchange_halo_group, its, ite, k
   real(RKIND), intent(inout) :: varfddaten(:,:),filtered(:,:), filtervar_prev(:,:), filtervar_curr(:,:), filtervar_next(:,:), laplacian_term(:,:)
   
   ! Local variables
-  integer :: i, k, filter_iCell, filter_iEdge, cell1, cell2, diffusion_step
-  real(RKIND) :: inv_s_max, kappacell, kappacell1, kappacell2, edge_sign
+  integer :: i, k, filter_iCell, filter_iEdge, cell1, cell2, diffusion_step, ierr
+  real(RKIND) :: inv_s_max, kappacell, kappacell1, kappacell2, edge_sign, diagonal
 
   ! Initialization
   filtered(:,:) = 0._RKIND
@@ -754,14 +798,10 @@ subroutine apply_diffusion_based_filter(domain, exchange_halo_group, its, ite, k
 
   inv_s_max = (dx_min / 2.0_RKIND)**2.0 / 2.0_RKIND
 
-   !   ! Store initial varfddaten into filtervar_prev
-   !   do i = its, ite
-   !     do k = kts, kte
-   !       filtervar_prev(k,i) = varfddaten(k,i)
-   !     end do
-   !   end do
-
-  filtervar_prev(:,:) = varfddaten(:,:)
+  ! The first Laplacian already needs the neighboring unfiltered input.
+  filtervar_prev(kts:kte,its:ite) = varfddaten(kts:kte,its:ite)
+  call exchange_halo_group(domain, 'physics:filtervar_prev', ierr)
+  if (ierr /= 0) call mpas_log_write('FDDA input exchange failed.', messageType=MPAS_LOG_CRIT)
 
   ! Compute the 2nd-order laplacian filter: filtervar_prev
   laplacian_term(:,:) = 0._RKIND
@@ -786,10 +826,12 @@ subroutine apply_diffusion_based_filter(domain, exchange_halo_group, its, ite, k
      end do
   else
      do filter_iCell = its, ite
+        diagonal = 0._RKIND
         do i = 1, nEdgesOnCell(filter_iCell)
            filter_iEdge = edgesOnCell(i, filter_iCell)
            edge_sign = invAreaCell(filter_iCell) * edgesOnCell_sign(i, filter_iCell) * &
               dvEdge(filter_iEdge) * invDcEdge(filter_iEdge)
+           diagonal = diagonal + abs(edge_sign)
            cell1 = cellsOnEdge(1, filter_iEdge)
            cell2 = cellsOnEdge(2, filter_iEdge)
            do k = kts, kte
@@ -797,9 +839,13 @@ subroutine apply_diffusion_based_filter(domain, exchange_halo_group, its, ite, k
                  edge_sign * (filtervar_prev(k, cell2) - filtervar_prev(k, cell1))
            end do
         end do
+        ! Each diagonal of the isotropic negative Laplacian is a lower
+        ! bound on its largest eigenvalue. Reject an impossible s_max.
+        if (diagonal * inv_s_max > 1._RKIND) &
+           call mpas_log_write('FDDA config_dx_min is too large for this mesh.', messageType=MPAS_LOG_CRIT)
      end do
   endif
-  
+
   ! Update filtervar_curr and filtered
   do i = its, ite
    do k = kts, kte
@@ -814,15 +860,11 @@ do i = its, ite
 end do
 
 
-! filtervar_prev(:,:) = varfddaten(:,:)
-!$OMP BARRIER
-   call exchange_halo_group(domain, 'physics:filtervar_curr')
-!$OMP BARRIER
-
-
-! Diffusion steps
+! Exchange only the current polynomial term that the next stencil reads.
 do diffusion_step = 3, n_steps + 1
-   
+   call exchange_halo_group(domain, 'physics:filtervar_curr', ierr)
+   if (ierr /= 0) call mpas_log_write('FDDA recurrence exchange failed.', messageType=MPAS_LOG_CRIT)
+
    laplacian_term(:,:) = 0._RKIND
 
    if (diffusion_filter_anisotropic) then
@@ -874,18 +916,12 @@ do diffusion_step = 3, n_steps + 1
    filtervar_prev(:, :) = filtervar_curr(:, :)
    filtervar_curr(:, :) = filtervar_next(:, :)
    
-   !$OMP BARRIER
-      call exchange_halo_group(domain, 'physics:filtervar_curr')
-   !$OMP BARRIER
-   
-
-   
 end do
 
-
-
-  ! Deallocate arrays
-!   deallocate(filtered, filtervar_prev, filtervar_curr, filtervar_next, laplacian_term)
+  ! Commit this component before the caller clears the shared workspace.
+  if (.not. all(ieee_is_finite(filtered(kts:kte,its:ite)))) &
+     call mpas_log_write('Nonfinite FDDA result. Check config_dx_min and filter scales.', messageType=MPAS_LOG_CRIT)
+  varfddaten(kts:kte,its:ite) = filtered(kts:kte,its:ite)
 
 end subroutine apply_diffusion_based_filter
 
