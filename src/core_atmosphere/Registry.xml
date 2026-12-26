@@ -512,7 +512,7 @@
                      units="-"
                      description="Legacy PBL switch for conventional runs only. LES uses the AGL ramp."
                      possible_values=".true. or .false."/>
-               
+
                 <nml_option name="config_fdda_q_min_layer" type="integer" default_value="0"
                      units="-"
                      description="Number of lowest layers excluded from water vapor mixing ratio nudging"/>
@@ -589,15 +589,15 @@
                      units="-"
                      description="Use a conservative variable-coefficient Laplacian with area scaling on edges"
                      possible_values=".true. or .false."/>
-               
+
                 <nml_option name="sigma_gaussianfilter" type="real" default_value="200000"
                      units="m"
                      description="Deprecated, unused. The diffusion scale L is sqrt(12) times Gaussian sigma."/>
-               
+
                 <nml_option name="config_filter_scale" type="real" default_value="200000"
                      units="m"
                      description="Diffusion length L in metres. Gaussian response is exp(-L^2 k^2 / 24)."/>
-               
+
                 <nml_option name="config_dx_min" type="real" default_value="0."
                      units="m"
                      description="Spacing in metres for the spectral bound. Zero derives the bound from the mesh."/>
@@ -668,7 +668,7 @@
                 <nml_option name="config_fdda_mask_transition" type="real" default_value="0.0"
                      units="m"
                      description="Taper width inside the outer mask boundary"/>
-                         
+
         </nml_record>
 
 <!-- **************************************************************************************** -->
@@ -1149,9 +1149,9 @@
 #endif
 		</stream>
 
-		<stream name="fdda" 
-                        type="input" 
-                        filename_template="x1.40962.fdda.nc" 
+		<stream name="fdda"
+                        type="input"
+                        filename_template="x1.40962.fdda.nc"
                         filename_interval="input_interval"
                         input_interval="6:00:00"
                         in_defaults="false"

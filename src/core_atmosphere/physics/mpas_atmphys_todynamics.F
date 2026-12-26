@@ -204,11 +204,11 @@
  call mpas_pool_get_array(tend_physics,'rqicuten',rqicuten)
  call mpas_pool_get_array(tend_physics,'rqscuten',rqscuten)
  call mpas_pool_get_array(tend_physics,'rucuten_Edge',rucuten_Edge)
- 
+
  call mpas_pool_get_array(tend_physics, 'rthfddaten', rthfddaten)
  call mpas_pool_get_array(tend_physics, 'rqvfddaten', rqvfddaten)
  call mpas_pool_get_array(tend_physics,'rufddaten_Edge',rufddaten_Edge)
- 
+
  call mpas_pool_get_array(tend_physics,'rthratenlw',rthratenlw)
  call mpas_pool_get_array(tend_physics,'rthratensw',rthratensw)
 
@@ -248,7 +248,7 @@
  if(.not. associated(rniblten)) allocate(rniblten(0,0))
  if(.not. associated(rnifablten)) allocate(rnifablten(0,0))
  if(.not. associated(rnwfablten)) allocate(rnwfablten(0,0))
- 
+
  ! The projected wind is reused by dynamics.  Exchange the final, masked
  ! cell tendencies even without filtering, outside any threaded loop and
  ! before passing the arrays as input arguments to the projection.
