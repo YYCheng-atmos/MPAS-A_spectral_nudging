@@ -24,6 +24,7 @@
  use mpas_atmphys_driver_oml
  use mpas_atmphys_constants
  use mpas_atmphys_interface
+ use mpas_atmphys_sfc_diagnostics,only: atmphys_sfc_diagnostics
  use mpas_atmphys_update
  use mpas_atmphys_vars, only: l_camlw,l_conv,l_radtlw,l_radtsw
  use mpas_timer
@@ -37,17 +38,7 @@
  ! Abstract interface for routine used to communicate halos of fields
  ! in a named group
  !
- abstract interface
-    subroutine halo_exchange_routine(domain, halo_group, ierr)
- 
-       use mpas_derived_types, only : domain_type
- 
-       type (domain_type), intent(inout) :: domain
-       character(len=*), intent(in) :: halo_group
-       integer, intent(out), optional :: ierr
- 
-    end subroutine halo_exchange_routine
- end interface
+#include "mpas_halo_interface.inc"
  
 !MPAS top physics driver.
 !Laura D. Fowler (send comments to laura@ucar.edu).
@@ -147,6 +138,7 @@
                                  output_noahmp,       &
                                  tend_physics,        &
                                  atm_input,           &
+                                 ngw_input,           &
                                  sfc_input
 
  logical,pointer:: config_frac_seaice
@@ -212,6 +204,7 @@
     call mpas_pool_get_subpool(block%structs,'output_noahmp'      ,output_noahmp      )
     call mpas_pool_get_subpool(block%structs,'atm_input'          ,atm_input          )
     call mpas_pool_get_subpool(block%structs,'sfc_input'          ,sfc_input          )
+    call mpas_pool_get_subpool(block%structs,'ngw_input'          ,ngw_input          )
     call mpas_pool_get_subpool(block%structs,'tend_physics'       ,tend_physics       )
 
     call mpas_pool_get_dimension(block%dimensions,'nThreads',nThreads)
@@ -320,14 +313,21 @@
           enddo
        endif
 
-       call allocate_seaice
+       call allocate_seaice(block%configs)
 !$OMP PARALLEL DO
        do thread=1,nThreads
           call driver_seaice(block%configs,diag_physics,sfc_input, &
                              cellSolveThreadStart(thread),cellSolveThreadEnd(thread))
        enddo
 !$OMP END PARALLEL DO
-       call deallocate_seaice
+       call deallocate_seaice(block%configs)
+
+!$OMP PARALLEL DO
+       do thread=1,nThreads
+          call atmphys_sfc_diagnostics(block%configs,mesh,diag,diag_physics,sfc_input,output_noahmp, &
+                           cellSolveThreadStart(thread),cellSolveThreadEnd(thread))
+       enddo
+!$OMP END PARALLEL DO
     endif
 
     !call to pbl schemes:
@@ -345,14 +345,14 @@
 
     !call to gravity wave drag over orography scheme:
     if(config_gwdo_scheme .ne. 'off') then
-       call allocate_gwdo
+       call allocate_gwdo(block%configs)
 !$OMP PARALLEL DO
        do thread=1,nThreads
-          call driver_gwdo(itimestep,block%configs,mesh,sfc_input,diag_physics,tend_physics, &
-                           cellSolveThreadStart(thread),cellSolveThreadEnd(thread))
+          call driver_gwdo(itimestep,block%configs,mesh,sfc_input,ngw_input,diag_physics,       &
+                           tend_physics,cellSolveThreadStart(thread),cellSolveThreadEnd(thread))
        end do
 !$OMP END PARALLEL DO
-       call deallocate_gwdo
+       call deallocate_gwdo(block%configs)
     endif
 
     !call to convection scheme:
@@ -376,25 +376,22 @@
     !update diagnostics:
     if(config_convection_scheme .ne. 'off') then
 !$OMP PARALLEL DO
-      do thread=1,nThreads
-         call update_convection_step2(block%configs,diag_physics, &
-         cellSolveThreadStart(thread),cellSolveThreadEnd(thread))
-      end do
-      
-      
-      !$OMP END PARALLEL DO
-   end if
-   
-   !call to FDDA scheme within MPAS physics (not WRF physics) added by yycheng 2024.12.21 not sure how to parallel
-   if(config_fdda_scheme .ne. 'off') then
-      !$OMP PARALLEL DO
-      do thread=1,nThreads
-         time_lev = 1
-         call apply_fdda(domain,exchange_halo_group,xtime_s,block%configs,mesh,state,time_lev,fdda,diag,diag_physics,tend_physics, &
-         cellSolveThreadStart(thread),cellSolveThreadEnd(thread))
-      end do
-      !$OMP END PARALLEL DO
-   endif
+       do thread=1,nThreads
+          call update_convection_step2(block%configs,diag_physics, &
+                               cellSolveThreadStart(thread),cellSolveThreadEnd(thread))
+       end do
+!$OMP END PARALLEL DO
+    end if
+
+    if(config_fdda_scheme .ne. 'off') then
+       time_lev = 1
+!$OMP PARALLEL DO
+       do thread=1,nThreads
+          call apply_fdda(domain,exchange_halo_group,xtime_s,block%configs,mesh,state,time_lev,fdda,diag,diag_physics,tend_physics, &
+                          cellSolveThreadStart(thread),cellSolveThreadEnd(thread))
+       end do
+!$OMP END PARALLEL DO
+    end if
 
     !deallocate arrays shared by all physics parameterizations:
     call deallocate_forall_physics(block%configs)

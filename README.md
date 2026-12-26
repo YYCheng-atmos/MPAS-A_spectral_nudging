@@ -1,26 +1,25 @@
-# MPAS-A spectralnug v1.1
+# MPAS-A spectral nudging for MPAS v8.4.2
 
-2026.06.04 Yiyuan Cheng
- 
-**Base model:** MPAS-A v8.2.2  
+This branch ports [Yiyuan Cheng's spectralnug v1.1 patch plus the coefficient module](https://github.com/YYCheng-atmos/MPAS-A_spectral_nudging/commit/ab291d4199a2b2f2d5debc3de131fc768009a44e) from MPAS-A v8.2.2 to [MPAS v8.4.2](https://github.com/MPAS-Dev/MPAS-Model/releases/tag/v8.4.2). It preserves the original FDDA analysis nudging by Bullock Jr. et al. (2018) and the diffusion filter based on Grooms et al. (2021) and Loose et al. (2022).
 
-
-This repository provides a modified MPAS-A v8.2.2 patch for **analysis nudging (FDDA)** and **diffusion-based scale-selective nudging**. The nudging implementation was migrated from the MPAS-A v4.0 FDDA framework of Bullock Jr. et al. (2018), while the spatial filtering follows the diffusion-based filtering idea of Grooms et al. (2021) and the GCM-Filters implementation of Loose et al. (2022).
-
-All original MPAS-A license terms are retained. This repository only contains the files needed to patch a clean MPAS-A v8.2.2 source tree.
-
+> **Compatibility baseline for review. Do not use this revision for LES production.**
+> The inherited diffusion code computes a filtered work array but leaves the tendencies used by dynamics unfiltered. This affects both `gaussian` and `taper`. The first stencil and wind transfer to edges lack halo exchanges. OpenMP calls into MPI from a parallel loop. A physics-free run may skip nudging entirely. The configuration examples below document the interface only.
 
 ## 1. Installation as a minimal patch
 
-this repository is organized as a **minimal patch** rather than a complete modified MPAS-A source tree. After preparing a clean MPAS-A v8.2.2 source code, copy the contents of this repository into the MPAS-A directory and overwrite the corresponding files.
+Start from a clean copy of tag `v8.4.2` (commit `f34984b2c89353cf31c235b08d3b4acd96b37bb3`). From the patch directory, run
 
 ```bash
-# Example only: run this from the patch repository
-cp -r ./* /path/to/MPAS-Model/
+git clone --depth 1 --branch v8.4.2 https://github.com/MPAS-Dev/MPAS-Model.git ../MPAS-Model-8.4.2
+cp -R src/. ../MPAS-Model-8.4.2/src/
+cd ../MPAS-Model-8.4.2
+# Use the compiler target and library environment for your installation.
+make -j 4 gfortran CORE=atmosphere
 ```
 
-Then recompile MPAS-A as usual.
+Only the files under `src/` are part of the overlay. Retain upstream dependencies, lookup tables, licenses and build instructions. Rebuild `init_atmosphere` in a separate patched tree if preparing targets with the extra reconstructed wind fields. The patch retains the upstream v8.4.2 defaults, including four dynamics substeps.
 
+Nudging defaults to `off`. The generated default input files are unchanged. To enable it, add a `&nudging` group and a single `fdda` input stream as described below. Omit that stream for free runs. Each target file must provide `th_fdda_new`, `qv_fdda_new`, `u_fdda_new`, and `v_fdda_new` on the model mesh and vertical levels.
 
 ## 2. Main features
 
@@ -45,7 +44,7 @@ The previous `scaled` option should no longer be selected through `config_fdda_s
 - Uses MPI halo exchanges, allowing filter scales much larger than the local grid spacing at relatively low communication cost.
 - Supports `taper` and `gaussian` diffusion-filter shapes.
 - Coefficients are computed following the GCM-Filters-style diffusion approximation.
-- OpenMP synchronization is required around block/halo exchanges during the filtering iterations.
+- Use one OpenMP thread for baseline diagnostics. Multiple MPI ranks may expose partition-dependent results.
 
 To enable scale-selective nudging with the diffusion filter:
 
@@ -68,7 +67,7 @@ config_n_steps      = 43
 
 Anisotropic diffusion
 
-Recommended for variable-resolution meshes. The diffusion coefficient is scaled by `areaCell`, so the effective filtering scale varies with mesh resolution. This helps maintain stability when applying diffusion filtering on variable-resolution grids.
+The diffusion coefficient is scaled by `areaCell`, so the effective filtering scale varies with mesh resolution. Verify the discrete operator and its stability on the target mesh before use.
 
 ```fortran
 config_fdda_diffusion_anisotropic = true
@@ -99,7 +98,7 @@ config_fdda_uv_coef   = 3.0e-4
 config_fdda_int       = 21600.
 ```
 
-Since v1.1, minimum and maximum vertical layers can be specified for each nudged variable. For example:
+Each variable uses an exclusive lower limit and an inclusive upper limit. A maximum of zero means no upper limit. The example selects layers 6 through 56. For example:
 
 ```fortran
 config_fdda_uv_min_layer = 5
@@ -115,7 +114,7 @@ src/core_atmosphere/Registry.xml
 
 ## 5. Regional-mask nudging
 
-v1.1 adds regional-mask nudging. Outside the selected region, the nudging tendency is set to zero. The previous resolution-dependent `scaled` logic is also handled in this mask framework.
+Set `config_fdda_region_mask = .true.` and choose `config_fdda_mask_type` from `scaled`, `circle`, `ellipse` or `box`. Outside the selected region, the nudging tendency is set to zero. The previous resolution-dependent `scaled` logic is also handled in this mask framework.
 
 Resolution-scaled range
 
@@ -153,7 +152,7 @@ config_fdda_mask_lat_max = 45.0
 
 ## 6. Example namelist block
 
-for VR92-25km mesh with 56 vertical layers
+Historical VR92–25 km example with 56 vertical layers. Always set `config_dx_min` (metres) for the actual mesh and verify the stability bound. Use at least three diffusion steps to avoid invalid coefficient indexing. The approximation error also depends on the ratio of filter scale to mesh spacing. Do not reuse the default 92 km spacing or this step count for LES.
 
 ```fortran
 &nudging
@@ -174,6 +173,7 @@ config_nudging_with_spatial_filter = true
 config_gaussian_filter             = false
 config_diffusion_filter            = true
 config_filter_shape                = 'taper'
+config_dx_min                     = 25000.0  ! illustrative only, verify on your mesh
 config_filter_scale                = 1000000.0
 config_n_steps                     = 43
 
@@ -187,7 +187,6 @@ The `streams.atmosphere` file should include:
 ```
 <immutable_stream name="fdda"
                   type="input"
-                  io_type="pnetcdf,cdf5"
                   filename_template="/path/to/your/nudging/target/FDDA_VR92-25km.$Y-$M-$D_$h.$m.$s.nc"
                   filename_interval="input_interval"
                   input_interval="6:00:00" />
@@ -198,14 +197,14 @@ The `streams.atmosphere` file should include:
 ## 7. Notes
 
 - `config_gaussian_filter` refers to an older direct physical-distance convolution filter. It is retained only for testing and should normally be kept `false`.
-- The diffusion filter is the recommended spatial-filter option.
+- The Gaussian diffusion kernel is selected with `config_filter_shape='gaussian'`. The older direct-distance option has different semantics and is unsuitable for distributed grids.
 - Some scripts for preparing FDDA target fields may still be workflow-dependent.
 - Please check `src/core_atmosphere/Registry.xml` for the complete and latest namelist definitions and variable input requirements.
 
 
 ## 8. Attribution
 
-- **Base model:** MPAS-A v8.2.2, Copyright (c) LANS and UCAR, BSD 3-Clause style license.
+- **Base model:** MPAS-A v8.4.2, Copyright (c) LANS and UCAR, BSD 3-Clause style license.
 - **Nudging reference:** Bullock Jr. et al. (2018), MPAS-A v4.0 analysis nudging.
 - **Diffusion filter references:** Grooms et al. (2021) and Loose et al. (2022).
 - **This work:** Migration and extensions by Yiyuan Cheng.

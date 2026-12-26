@@ -6,6 +6,15 @@
 ! distributed with this code, or at http://mpas-dev.github.com/license.html
 !
 !=================================================================================================================
+
+#ifdef MPAS_OPENACC
+#define MPAS_ACC_TIMER_START(X) call mpas_timer_start(X)
+#define MPAS_ACC_TIMER_STOP(X) call mpas_timer_stop(X)
+#else
+#define MPAS_ACC_TIMER_START(X)
+#define MPAS_ACC_TIMER_STOP(X)
+#endif
+
  module mpas_atmphys_todynamics
  use mpas_kind_types
  use mpas_pool_routines
@@ -13,10 +22,11 @@
  use mpas_atm_dimensions
 
  use mpas_atmphys_constants, only: R_d,R_v,degrad
+ use mpas_timer, only: mpas_timer_start, mpas_timer_stop
 
  implicit none
  private
- public:: physics_get_tend
+ public:: physics_get_tend, pre_physics_get_tend, post_physics_get_tend
 
 
 !Interface between the physics parameterizations and the non-hydrostatic dynamical core.
@@ -41,25 +51,48 @@
 !   number concentrations due to PBL processes.
 !   Laura D. Fowler (laura@ucar.edu) / 2024-05-16.
 
-!
-! Abstract interface for routine used to communicate halos of fields
-! in a named group
-!
- abstract interface
-    subroutine halo_exchange_routine(domain, halo_group, ierr)
-
-       use mpas_derived_types, only : domain_type
-
-       type (domain_type), intent(inout) :: domain
-       character(len=*), intent(in) :: halo_group
-       integer, intent(out), optional :: ierr
-
-    end subroutine halo_exchange_routine
- end interface
+ ! Provides definition of halo_exchange_routine
+#include "mpas_halo_interface.inc"
 
 
  contains
 
+
+!=================================================================================================================
+ subroutine pre_physics_get_tend(configs,state,diag,tend)
+!=================================================================================================================
+
+!input variables:
+ type(mpas_pool_type),intent(in):: configs
+ type(mpas_pool_type),intent(in):: state
+ type(mpas_pool_type),intent(in):: diag
+ type(mpas_pool_type),intent(in):: tend
+
+#ifdef MPAS_OPENACC
+!local variables:
+ real(kind=RKIND),dimension(:,:),pointer:: mass          ! time level 2 rho_zz
+ real(kind=RKIND),dimension(:,:),pointer:: mass_edge     ! diag rho_edge
+ real(kind=RKIND),dimension(:,:),pointer:: theta_m       ! time level 1
+ real(kind=RKIND),dimension(:,:,:),pointer:: scalars
+
+ real(kind=RKIND),dimension(:,:),pointer:: tend_u_phys
+ real(kind=RKIND),dimension(:,:,:),pointer:: tend_scalars
+
+ MPAS_ACC_TIMER_START('atm_srk3: physics ACC_data_xfer')
+ call mpas_pool_get_array(state,'theta_m' ,theta_m,1)
+ call mpas_pool_get_array(state,'scalars' ,scalars,1)
+ call mpas_pool_get_array(state,'rho_zz'  ,mass,2   )
+ call mpas_pool_get_array(diag ,'rho_edge',mass_edge)
+ call mpas_pool_get_array(diag ,'tend_u_phys',tend_u_phys)
+
+ !$acc update self(theta_m, scalars, mass, mass_edge)
+
+ call mpas_pool_get_array(tend,'scalars_tend',tend_scalars)
+ !$acc update self(tend_scalars) ! Probably not needed
+ MPAS_ACC_TIMER_STOP('atm_srk3: physics ACC_data_xfer')
+#endif
+
+ end subroutine pre_physics_get_tend
  
 !=================================================================================================================
  subroutine physics_get_tend(block,mesh,state,diag,tend,tend_physics,configs,rk_step,dynamics_substep, &
@@ -235,41 +268,61 @@
               rufddaten,rvfddaten,rthfddaten,rqvfddaten,rufddaten_Edge,                              &
               tend_th,tend_rtheta_physics,tend_scalars,tend_ru_physics,tend_u_phys,                  &
               exchange_halo_group)
-              
-              !clean up any pointers that were allocated with zero size before the call to physics_get_tend_work:
-              if(size(rucuten) == 0 ) deallocate(rucuten )
-              if(size(rvcuten) == 0 ) deallocate(rvcuten )
-              if(size(rthcuten) == 0) deallocate(rthcuten)
-              if(size(rqvcuten) == 0) deallocate(rqvcuten)
-              if(size(rqccuten) == 0) deallocate(rqccuten)
-              if(size(rqicuten) == 0) deallocate(rqicuten)
-              if(size(rqrcuten) == 0) deallocate(rqrcuten)
-              if(size(rqscuten) == 0) deallocate(rqscuten)
-              
-              if(size(rublten) == 0 ) deallocate(rublten )
-              if(size(rvblten) == 0 ) deallocate(rvblten )
-              if(size(rthblten) == 0) deallocate(rthblten)
-              if(size(rqvblten) == 0) deallocate(rqvblten)
-              if(size(rqcblten) == 0) deallocate(rqcblten)
-              if(size(rqiblten) == 0) deallocate(rqiblten)
-              if(size(rqsblten) == 0) deallocate(rqsblten)
-              if(size(rncblten) == 0) deallocate(rncblten)
-              if(size(rniblten) == 0) deallocate(rniblten)
-              if(size(rnifablten) == 0) deallocate(rnifablten)
-              if(size(rnwfablten) == 0) deallocate(rnwfablten)
-              
-              ! add fdda tend
-              if(size(rufddaten) == 0) deallocate(rufddaten)
-              if(size(rvfddaten) == 0) deallocate(rvfddaten)
-              if(size(rthfddaten) == 0) deallocate(rthfddaten)
-              if(size(rqvfddaten) == 0) deallocate(rqvfddaten)
-              if(size(rufddaten_Edge) == 0) deallocate(rufddaten_Edge)
-              
-              
-              deallocate(tend_th)
-              
-            end subroutine physics_get_tend
-            
+
+!clean up any pointers that were allocated with zero size before the call to physics_get_tend_work:
+ if(size(rucuten) == 0 ) deallocate(rucuten )
+ if(size(rvcuten) == 0 ) deallocate(rvcuten )
+ if(size(rthcuten) == 0) deallocate(rthcuten)
+ if(size(rqvcuten) == 0) deallocate(rqvcuten)
+ if(size(rqccuten) == 0) deallocate(rqccuten)
+ if(size(rqicuten) == 0) deallocate(rqicuten)
+ if(size(rqrcuten) == 0) deallocate(rqrcuten)
+ if(size(rqscuten) == 0) deallocate(rqscuten)
+
+ if(size(rublten) == 0 ) deallocate(rublten )
+ if(size(rvblten) == 0 ) deallocate(rvblten )
+ if(size(rthblten) == 0) deallocate(rthblten)
+ if(size(rqvblten) == 0) deallocate(rqvblten)
+ if(size(rqcblten) == 0) deallocate(rqcblten)
+ if(size(rqiblten) == 0) deallocate(rqiblten)
+ if(size(rqsblten) == 0) deallocate(rqsblten)
+ if(size(rncblten) == 0) deallocate(rncblten)
+ if(size(rniblten) == 0) deallocate(rniblten)
+ if(size(rnifablten) == 0) deallocate(rnifablten)
+ if(size(rnwfablten) == 0) deallocate(rnwfablten)
+
+ if(size(rufddaten) == 0) deallocate(rufddaten)
+ if(size(rvfddaten) == 0) deallocate(rvfddaten)
+ if(size(rthfddaten) == 0) deallocate(rthfddaten)
+ if(size(rqvfddaten) == 0) deallocate(rqvfddaten)
+ if(size(rufddaten_Edge) == 0) deallocate(rufddaten_Edge)
+
+ deallocate(tend_th)
+
+ end subroutine physics_get_tend
+
+ !=================================================================================================================
+ subroutine post_physics_get_tend(configs,state,diag,tend)
+!=================================================================================================================
+
+!input variables:
+ type(mpas_pool_type),intent(in):: configs
+ type(mpas_pool_type),intent(in):: state
+ type(mpas_pool_type),intent(in):: diag
+ type(mpas_pool_type),intent(in):: tend
+
+#ifdef MPAS_OPENACC
+!local variables:
+ real(kind=RKIND),dimension(:,:,:),pointer:: tend_scalars
+
+ MPAS_ACC_TIMER_START('atm_srk3: physics ACC_data_xfer')
+ call mpas_pool_get_array(tend,'scalars_tend',tend_scalars)
+ !$acc update device(tend_scalars)
+ MPAS_ACC_TIMER_STOP('atm_srk3: physics ACC_data_xfer')
+#endif
+
+ end subroutine post_physics_get_tend
+
 !=================================================================================================================
 subroutine physics_get_tend_work( &
       block,mesh,nCells,nEdges,nCellsSolve,nEdgesSolve,rk_step,dynamics_substep,             &
