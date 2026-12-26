@@ -1,7 +1,9 @@
 # MPAS-A spectralnug v1.1
 
-2026.06.04 Yiyuan Cheng
- 
+2026.12.26 Yiyuan Cheng
+
+Fixed diffusion filter write-back and MPI halo exchanges for nudging tendencies.
+
 **Base model:** MPAS-A v8.2.2  
 
 
