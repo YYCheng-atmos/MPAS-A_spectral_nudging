@@ -19,6 +19,8 @@
  use mpas_kind_types
  use mpas_pool_routines
  use mpas_dmpar
+ use mpas_log, only: mpas_log_write
+ use mpas_derived_types, only: MPAS_LOG_CRIT
  use mpas_atm_dimensions
 
  use mpas_atmphys_constants, only: R_d,R_v,degrad
@@ -122,8 +124,9 @@
                                   radt_lw_scheme,    &
                                   radt_sw_scheme,    &
                                   fdda_scheme
+ logical,pointer:: fdda_uv
 
- integer:: i,iCell,k,n
+ integer:: i,iCell,k,n,ierr
  integer,pointer:: index_qv,index_qc,index_qr,index_qi,index_qs
  integer,pointer:: index_nc,index_ni,index_nifa,index_nwfa
  integer,pointer:: nCells,nCellsSolve,nEdges,nEdgesSolve
@@ -202,8 +205,6 @@
  call mpas_pool_get_array(tend_physics,'rqscuten',rqscuten)
  call mpas_pool_get_array(tend_physics,'rucuten_Edge',rucuten_Edge)
  
- call mpas_pool_get_array(tend_physics, 'rufddaten', rufddaten)
- call mpas_pool_get_array(tend_physics, 'rvfddaten', rvfddaten)
  call mpas_pool_get_array(tend_physics, 'rthfddaten', rthfddaten)
  call mpas_pool_get_array(tend_physics, 'rqvfddaten', rqvfddaten)
  call mpas_pool_get_array(tend_physics,'rufddaten_Edge',rufddaten_Edge)
@@ -248,12 +249,23 @@
  if(.not. associated(rnifablten)) allocate(rnifablten(0,0))
  if(.not. associated(rnwfablten)) allocate(rnwfablten(0,0))
  
- ! add fdda tend
- if(.not. associated(rufddaten)) allocate(rufddaten(0,0))
- if(.not. associated(rvfddaten)) allocate(rvfddaten(0,0))
- if(.not. associated(rthfddaten)) allocate(rthfddaten(0,0))
- if(.not. associated(rqvfddaten)) allocate(rqvfddaten(0,0))
- if(.not. associated(rufddaten_Edge)) allocate(rufddaten_Edge(0,0))
+ ! The projected wind is reused by dynamics.  Exchange the final, masked
+ ! cell tendencies even without filtering, outside any threaded loop and
+ ! before passing the arrays as input arguments to the projection.
+ if (fdda_scheme /= 'off' .and. rk_step == 1 .and. dynamics_substep == 1) then
+    call mpas_pool_get_config(configs, 'config_fdda_uv', fdda_uv)
+    if (fdda_uv) then
+       call exchange_halo_group(block%domain, 'physics:uvfddaten', ierr=ierr)
+       if (ierr /= 0) call mpas_log_write('FDDA wind halo exchange failed.', messageType=MPAS_LOG_CRIT)
+       call mpas_pool_get_array(tend_physics, 'rufddaten', rufddaten)
+       call mpas_pool_get_array(tend_physics, 'rvfddaten', rvfddaten)
+       call tend_toEdges(block,mesh,rufddaten,rvfddaten,rufddaten_Edge,nEdgesSolve)
+    else
+       rufddaten_Edge(:,:) = 0._RKIND
+    end if
+    ! Without a PBL scheme no other process initializes this diagnostic.
+    if (pbl_scheme == 'off') tend_u_phys(:,:) = 0._RKIND
+ end if
 
  call physics_get_tend_work( &
               block,mesh,nCells,nEdges,nCellsSolve,nEdgesSolve,rk_step,dynamics_substep,             &
@@ -265,7 +277,7 @@
               rncblten,rniblten,rnifablten,rnwfablten,                                               &
               rucuten,rvcuten,rthcuten,rqvcuten,rqccuten,rqrcuten,rqicuten,rqscuten,                 &
               rthratenlw,rthratensw,rublten_Edge,rucuten_Edge,                                       &
-              rufddaten,rvfddaten,rthfddaten,rqvfddaten,rufddaten_Edge,                              &
+              rthfddaten,rqvfddaten,rufddaten_Edge,                                                  &
               tend_th,tend_rtheta_physics,tend_scalars,tend_ru_physics,tend_u_phys,                  &
               exchange_halo_group)
 
@@ -290,12 +302,6 @@
  if(size(rniblten) == 0) deallocate(rniblten)
  if(size(rnifablten) == 0) deallocate(rnifablten)
  if(size(rnwfablten) == 0) deallocate(rnwfablten)
-
- if(size(rufddaten) == 0) deallocate(rufddaten)
- if(size(rvfddaten) == 0) deallocate(rvfddaten)
- if(size(rthfddaten) == 0) deallocate(rthfddaten)
- if(size(rqvfddaten) == 0) deallocate(rqvfddaten)
- if(size(rufddaten_Edge) == 0) deallocate(rufddaten_Edge)
 
  deallocate(tend_th)
 
@@ -334,7 +340,7 @@ subroutine physics_get_tend_work( &
       rncblten,rniblten,rnifablten,rnwfablten,                                               &
       rucuten,rvcuten,rthcuten,rqvcuten,rqccuten,rqrcuten,rqicuten,rqscuten,                 &
       rthratenlw,rthratensw,rublten_Edge,rucuten_Edge,                                       &
-      rufddaten,rvfddaten,rthfddaten,rqvfddaten,rufddaten_Edge,                              &
+      rthfddaten,rqvfddaten,rufddaten_Edge,                                                  &
       tend_th,tend_theta,tend_scalars,tend_u,tend_u_phys,                                    &
       exchange_halo_group)
 !=================================================================================================================
@@ -388,11 +394,9 @@ subroutine physics_get_tend_work( &
 
  !FDDA vars added by yycheng
  character(len=StrKIND),intent(in):: fdda_scheme
- real(kind=RKIND),intent(in),dimension(nVertLevels,nCells+1):: rufddaten
- real(kind=RKIND),intent(in),dimension(nVertLevels,nCells+1):: rvfddaten
  real(kind=RKIND),intent(in),dimension(nVertLevels,nCells+1):: rthfddaten
  real(kind=RKIND),intent(in),dimension(nVertLevels,nCells+1):: rqvfddaten
- real(kind=RKIND),intent(inout),dimension(nVertLevels,nEdges+1):: rufddaten_Edge                              
+ real(kind=RKIND),intent(in),dimension(nVertLevels,nEdges+1):: rufddaten_Edge
 
 
 !inout arguments:
@@ -401,7 +405,7 @@ subroutine physics_get_tend_work( &
  real(kind=RKIND),intent(inout),dimension(nVertLevels,nEdges+1):: tend_u
  real(kind=RKIND),intent(inout),dimension(nVertLevels,nEdges+1):: tend_u_phys
 
- real(kind=RKIND),intent(inout),dimension(nVertLevels,nCells+1):: tend_th
+ real(kind=RKIND),intent(inout),dimension(nVertLevels,nCellsSolve):: tend_th
  real(kind=RKIND),intent(inout),dimension(nVertLevels,nCells+1):: tend_theta
 
  real(kind=RKIND),intent(inout),dimension(num_scalars,nVertLevels,nCells+1):: tend_scalars
@@ -498,28 +502,25 @@ subroutine physics_get_tend_work( &
     end select cu_select
  endif
 
-!add coupled tendencies due to four-dimensional data assimilation (fdda): modified by yycheng
- if(fdda_scheme .ne. 'off') then
-
-   !  allocate(rufddaten_Edge(nVertLevels,nEdges))
-    rufddaten_Edge(:,:) = 0.
-    call tend_toEdges(block,mesh,rufddaten,rvfddaten,rufddaten_Edge)
+ ! FDDA contributes acceleration to the diagnostic and mass-weighted
+ ! tendencies to dynamics.  The dry-theta conversion below is shared.
+ if (fdda_scheme /= 'off') then
+    if (rk_step == 1 .and. dynamics_substep == 1) then
+       tend_u_phys(:,1:nEdgesSolve) = tend_u_phys(:,1:nEdgesSolve) + rufddaten_Edge(:,1:nEdgesSolve)
+    end if
     do i = 1, nEdgesSolve
-    do k  = 1, nVertLevels
-       tend_u(k,i)=tend_u(k,i)+rufddaten_Edge(k,i)*mass_edge(k,i)
-    enddo
-    enddo
-   !  deallocate(rufddaten_Edge)
+       do k = 1, nVertLevels
+          tend_u(k,i) = tend_u(k,i) + rufddaten_Edge(k,i)*mass_edge(k,i)
+       end do
+    end do
 
     do i = 1, nCellsSolve
-    do k = 1, nVertLevels
-       tend_th(k,i) = tend_th(k,i) + rthfddaten(k,i)*mass(k,i)
-      !  tend_qv(k,i) = tend_qv(k,i) + rqvfddaten(k,i)*mass(k,i)
-       tend_scalars(index_qv,k,i) = tend_scalars(index_qv,k,i) + rqvfddaten(k,i)*mass(k,i)
-
-    enddo
-    enddo
- endif
+       do k = 1, nVertLevels
+          tend_th(k,i) = tend_th(k,i) + rthfddaten(k,i)*mass(k,i)
+          tend_scalars(index_qv,k,i) = tend_scalars(index_qv,k,i) + rqvfddaten(k,i)*mass(k,i)
+       end do
+    end do
+ end if
 
 !add coupled tendencies due to longwave radiation:
  if(radt_lw_scheme .ne. 'off') then
@@ -554,7 +555,7 @@ subroutine physics_get_tend_work( &
  end subroutine physics_get_tend_work
 
 !=================================================================================================================
- subroutine tend_toEdges(block,mesh,Ux_tend,Uy_tend,U_tend)
+ subroutine tend_toEdges(block,mesh,Ux_tend,Uy_tend,U_tend,owned_edges)
 !=================================================================================================================
 
  use mpas_atm_dimensions
@@ -563,14 +564,17 @@ subroutine physics_get_tend_work( &
  type(block_type),intent(in),target:: block
  type(mpas_pool_type),intent(in):: mesh
  real(kind=RKIND),intent(in),dimension(:,:),target:: Ux_tend,Uy_tend 
+ integer,intent(in),optional:: owned_edges
 
 !output arguments:
  real(kind=RKIND),intent(out),dimension(:,:):: U_tend
 
 !local variables:
- integer:: iCell,iEdge,k,j
+ logical,pointer:: on_a_sphere
+ real(kind=RKIND),dimension(:),pointer:: angleEdge
+ integer:: iEdge,last_edge
  integer:: cell1, cell2
- integer,pointer:: nCells,nCellsSolve,nEdges
+ integer,pointer:: nCells,nEdges
  integer,dimension(:,:),pointer:: cellsOnEdge
 
  real(kind=RKIND),dimension(:,:),pointer:: east,north,edgeNormalVectors
@@ -578,7 +582,6 @@ subroutine physics_get_tend_work( &
 !-----------------------------------------------------------------------------------------------------------------
 
  call mpas_pool_get_dimension(mesh,'nCells',nCells)
- call mpas_pool_get_dimension(mesh,'nCellsSolve',nCellsSolve)
  call mpas_pool_get_dimension(mesh,'nEdges',nEdges)
 
  call mpas_pool_get_array(mesh,'east',east)
@@ -587,9 +590,28 @@ subroutine physics_get_tend_work( &
 
  call mpas_pool_get_array(mesh,'cellsOnEdge',cellsOnEdge)
 
- do iEdge = 1, nEdges
+ ! A single cell halo covers the endpoints of owned FDDA edges only.
+ ! Leave external boundary edges (a missing second cell) unforced.
+ last_edge = nEdges
+ if (present(owned_edges)) then
+    call mpas_pool_get_config(mesh,'on_a_sphere',on_a_sphere)
+    if (.not. on_a_sphere) call mpas_pool_get_array(mesh,'angleEdge',angleEdge)
+    last_edge = owned_edges
+    U_tend(:,:) = 0._RKIND
+ end if
+ do iEdge = 1, last_edge
     cell1 = cellsOnEdge(1,iEdge)
     cell2 = cellsOnEdge(2,iEdge)
+    if (present(owned_edges)) then
+       if (min(cell1,cell2) < 1 .or. max(cell1,cell2) > nCells) cycle
+       ! On Cartesian meshes mpas_reconstruct returns X/Y in the zonal
+       ! and meridional fields. Use the same edge convention as init_atmosphere.
+       if (.not. on_a_sphere) then
+          U_tend(:,iEdge) = 0.5_RKIND * (cos(angleEdge(iEdge)) * (Ux_tend(:,cell1) + Ux_tend(:,cell2)) &
+                                       + sin(angleEdge(iEdge)) * (Uy_tend(:,cell1) + Uy_tend(:,cell2)))
+          cycle
+       end if
+    end if
                            
     U_tend(:,iEdge) =  Ux_tend(:,cell1) * 0.5 * (edgeNormalVectors(1,iEdge) * east(1,cell1)   &
                                               +  edgeNormalVectors(2,iEdge) * east(2,cell1)   &

@@ -16,7 +16,38 @@ module mpas_atm_halos
    procedure (halo_exchange_routine), pointer :: exchange_halo_group
 
 
+#ifdef DO_PHYSICS
+   private :: physics_halo_flags
+#endif
+
    contains
+
+#ifdef DO_PHYSICS
+   ! Inactive package fields have no usable dimensions for halo buffer allocation.
+   ! Use the same Registry and namelist tests at setup and teardown.
+   subroutine physics_halo_flags(domain, use_bl, use_cu, use_fdda_uv, use_filter)
+      type (domain_type), intent(in) :: domain
+      logical, intent(out) :: use_bl, use_cu, use_fdda_uv, use_filter
+      type (mpas_pool_field_info_type) :: u_info, v_info
+      character(len=StrKIND), pointer :: scheme
+      logical, pointer :: uv, spatial, diffusion
+
+      call mpas_pool_get_field_info(domain % blocklist % allFields, 'rublten', u_info)
+      call mpas_pool_get_field_info(domain % blocklist % allFields, 'rvblten', v_info)
+      use_bl = u_info % isActive .and. v_info % isActive
+
+      call mpas_pool_get_field_info(domain % blocklist % allFields, 'rucuten', u_info)
+      call mpas_pool_get_field_info(domain % blocklist % allFields, 'rvcuten', v_info)
+      use_cu = u_info % isActive .and. v_info % isActive
+
+      call mpas_pool_get_config(domain % blocklist % configs, 'config_fdda_scheme', scheme)
+      call mpas_pool_get_config(domain % blocklist % configs, 'config_fdda_uv', uv)
+      call mpas_pool_get_config(domain % blocklist % configs, 'config_nudging_with_spatial_filter', spatial)
+      call mpas_pool_get_config(domain % blocklist % configs, 'config_diffusion_filter', diffusion)
+      use_fdda_uv = scheme /= 'off' .and. uv
+      use_filter = scheme /= 'off' .and. spatial .and. diffusion
+   end subroutine physics_halo_flags
+#endif
 
 
    !-----------------------------------------------------------------------
@@ -48,6 +79,11 @@ module mpas_atm_halos
 
       ! Local variables
       character(len=StrKIND), pointer :: config_halo_exch_method
+#ifdef DO_PHYSICS
+      logical :: use_bl, use_cu, use_fdda_uv, use_filter
+
+      call physics_halo_flags(domain, use_bl, use_cu, use_fdda_uv, use_filter)
+#endif
 
 
       !
@@ -157,34 +193,29 @@ module mpas_atm_halos
          !
          ! Set up halo exchange groups used by physics
          !
-         call mpas_dmpar_exch_group_create(domain, 'physics:blten')
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:blten', 'rublten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:blten', 'rvblten', timeLevel=1, haloLayers=(/1,2/))
+         if (use_bl) then
+            call mpas_dmpar_exch_group_create(domain, 'physics:blten')
+            call mpas_dmpar_exch_group_add_field(domain, 'physics:blten', 'rublten', timeLevel=1, haloLayers=(/1,2/))
+            call mpas_dmpar_exch_group_add_field(domain, 'physics:blten', 'rvblten', timeLevel=1, haloLayers=(/1,2/))
+         end if
 
-         call mpas_dmpar_exch_group_create(domain, 'physics:cuten')
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:cuten', 'rucuten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:cuten', 'rvcuten', timeLevel=1, haloLayers=(/1,2/))
+         if (use_cu) then
+            call mpas_dmpar_exch_group_create(domain, 'physics:cuten')
+            call mpas_dmpar_exch_group_add_field(domain, 'physics:cuten', 'rucuten', timeLevel=1, haloLayers=(/1,2/))
+            call mpas_dmpar_exch_group_add_field(domain, 'physics:cuten', 'rvcuten', timeLevel=1, haloLayers=(/1,2/))
+         end if
 
-         call mpas_dmpar_exch_group_create(domain, 'physics:uvfddaten')
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:uvfddaten', 'rufddaten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:uvfddaten', 'rvfddaten', timeLevel=1, haloLayers=(/1,2/))
+         if (use_fdda_uv) then
+            call mpas_dmpar_exch_group_create(domain, 'physics:uvfddaten')
+            call mpas_dmpar_exch_group_add_field(domain, 'physics:uvfddaten', 'rufddaten', timeLevel=1, haloLayers=(/1/))
+            call mpas_dmpar_exch_group_add_field(domain, 'physics:uvfddaten', 'rvfddaten', timeLevel=1, haloLayers=(/1/))
+         end if
 
-         call mpas_dmpar_exch_group_create(domain, 'physics:thfddaten')
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:thfddaten', 'rthfddaten', timeLevel=1, haloLayers=(/1,2/))
-       
-         call mpas_dmpar_exch_group_create(domain, 'physics:qvfddaten')
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:qvfddaten', 'rqvfddaten', timeLevel=1, haloLayers=(/1,2/))
-       
-         call mpas_dmpar_exch_group_create(domain, 'physics:filtervar_prev')
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:filtervar_prev', 'filtervar_prev', timeLevel=1, haloLayers=(/1,2/))
-       
-         call mpas_dmpar_exch_group_create(domain, 'physics:filtervar_curr')
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:filtervar_curr', 'filtervar_curr', timeLevel=1, haloLayers=(/1,2/))
-       
-         call mpas_dmpar_exch_group_create(domain, 'physics:filtervar_next')
-         call mpas_dmpar_exch_group_add_field(domain, 'physics:filtervar_next', 'filtervar_next', timeLevel=1, haloLayers=(/1,2/))
-
-       
+         if (use_filter) then
+            call mpas_dmpar_exch_group_create(domain, 'physics:filtervar_curr')
+            call mpas_dmpar_exch_group_add_field(domain, 'physics:filtervar_curr', 'filtervar_curr', &
+                                                 timeLevel=1, haloLayers=(/1/))
+         end if
 #endif
 
          !
@@ -309,42 +340,33 @@ module mpas_atm_halos
          !
          ! Set up halo exchange groups used by physics
          !
-         call mpas_halo_exch_group_create(domain, 'physics:blten')
-         call mpas_halo_exch_group_add_field(domain, 'physics:blten', 'rublten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_add_field(domain, 'physics:blten', 'rvblten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_complete(domain, 'physics:blten')
+         if (use_bl) then
+            call mpas_halo_exch_group_create(domain, 'physics:blten')
+            call mpas_halo_exch_group_add_field(domain, 'physics:blten', 'rublten', timeLevel=1, haloLayers=(/1,2/))
+            call mpas_halo_exch_group_add_field(domain, 'physics:blten', 'rvblten', timeLevel=1, haloLayers=(/1,2/))
+            call mpas_halo_exch_group_complete(domain, 'physics:blten')
+         end if
 
-         call mpas_halo_exch_group_create(domain, 'physics:cuten')
-         call mpas_halo_exch_group_add_field(domain, 'physics:cuten', 'rucuten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_add_field(domain, 'physics:cuten', 'rvcuten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_complete(domain, 'physics:cuten')
+         if (use_cu) then
+            call mpas_halo_exch_group_create(domain, 'physics:cuten')
+            call mpas_halo_exch_group_add_field(domain, 'physics:cuten', 'rucuten', timeLevel=1, haloLayers=(/1,2/))
+            call mpas_halo_exch_group_add_field(domain, 'physics:cuten', 'rvcuten', timeLevel=1, haloLayers=(/1,2/))
+            call mpas_halo_exch_group_complete(domain, 'physics:cuten')
+         end if
 
-         call mpas_halo_exch_group_create(domain, 'physics:uvfddaten')
-         call mpas_halo_exch_group_add_field(domain, 'physics:uvfddaten', 'rufddaten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_add_field(domain, 'physics:uvfddaten', 'rvfddaten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_complete(domain, 'physics:uvfddaten')
+         if (use_fdda_uv) then
+            call mpas_halo_exch_group_create(domain, 'physics:uvfddaten')
+            call mpas_halo_exch_group_add_field(domain, 'physics:uvfddaten', 'rufddaten', timeLevel=1, haloLayers=(/1/))
+            call mpas_halo_exch_group_add_field(domain, 'physics:uvfddaten', 'rvfddaten', timeLevel=1, haloLayers=(/1/))
+            call mpas_halo_exch_group_complete(domain, 'physics:uvfddaten')
+         end if
 
-         call mpas_halo_exch_group_create(domain, 'physics:thfddaten')
-         call mpas_halo_exch_group_add_field(domain, 'physics:thfddaten', 'rthfddaten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_complete(domain, 'physics:thfddaten')
-
-         call mpas_halo_exch_group_create(domain, 'physics:qvfddaten')
-         call mpas_halo_exch_group_add_field(domain, 'physics:qvfddaten', 'rqvfddaten', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_complete(domain, 'physics:qvfddaten')
-
-         call mpas_halo_exch_group_create(domain, 'physics:filtervar_prev')
-         call mpas_halo_exch_group_add_field(domain, 'physics:filtervar_prev', 'filtervar_prev', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_complete(domain, 'physics:filtervar_prev')
-
-         call mpas_halo_exch_group_create(domain, 'physics:filtervar_curr')
-         call mpas_halo_exch_group_add_field(domain, 'physics:filtervar_curr', 'filtervar_curr', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_complete(domain, 'physics:filtervar_curr')
-
-         call mpas_halo_exch_group_create(domain, 'physics:filtervar_next')
-         call mpas_halo_exch_group_add_field(domain, 'physics:filtervar_next', 'filtervar_next', timeLevel=1, haloLayers=(/1,2/))
-         call mpas_halo_exch_group_complete(domain, 'physics:filtervar_next')
-
-
+         if (use_filter) then
+            call mpas_halo_exch_group_create(domain, 'physics:filtervar_curr')
+            call mpas_halo_exch_group_add_field(domain, 'physics:filtervar_curr', 'filtervar_curr', &
+                                                 timeLevel=1, haloLayers=(/1/))
+            call mpas_halo_exch_group_complete(domain, 'physics:filtervar_curr')
+         end if
 #endif
 
          !
@@ -395,6 +417,11 @@ module mpas_atm_halos
 
       ! Local variables
       character(len=StrKIND), pointer :: config_halo_exch_method
+#ifdef DO_PHYSICS
+      logical :: use_bl, use_cu, use_fdda_uv, use_filter
+
+      call physics_halo_flags(domain, use_bl, use_cu, use_fdda_uv, use_filter)
+#endif
 
 
       call mpas_pool_get_config(domain % blocklist % configs, 'config_halo_exch_method', config_halo_exch_method)
@@ -430,14 +457,10 @@ module mpas_atm_halos
          !
          ! Destroy halo exchange groups used by physics
          !
-         call mpas_dmpar_exch_group_destroy(domain, 'physics:blten')
-         call mpas_dmpar_exch_group_destroy(domain, 'physics:cuten')
-         call mpas_dmpar_exch_group_destroy(domain, 'physics:uvfddaten')
-         call mpas_dmpar_exch_group_destroy(domain, 'physics:thfddaten')
-         call mpas_dmpar_exch_group_destroy(domain, 'physics:qvfddaten')
-         call mpas_dmpar_exch_group_destroy(domain, 'physics:filtervar_prev')
-         call mpas_dmpar_exch_group_destroy(domain, 'physics:filtervar_curr')
-         call mpas_dmpar_exch_group_destroy(domain, 'physics:filtervar_next')
+         if (use_bl) call mpas_dmpar_exch_group_destroy(domain, 'physics:blten')
+         if (use_cu) call mpas_dmpar_exch_group_destroy(domain, 'physics:cuten')
+         if (use_fdda_uv) call mpas_dmpar_exch_group_destroy(domain, 'physics:uvfddaten')
+         if (use_filter) call mpas_dmpar_exch_group_destroy(domain, 'physics:filtervar_curr')
 #endif
 
       else if (trim(config_halo_exch_method) == 'mpas_halo') then
@@ -472,14 +495,10 @@ module mpas_atm_halos
          !
          ! Destroy halo exchange groups used by physics
          !
-         call mpas_halo_exch_group_destroy(domain, 'physics:blten')
-         call mpas_halo_exch_group_destroy(domain, 'physics:cuten')
-         call mpas_halo_exch_group_destroy(domain, 'physics:uvfddaten')
-         call mpas_halo_exch_group_destroy(domain, 'physics:thfddaten')
-         call mpas_halo_exch_group_destroy(domain, 'physics:qvfddaten')
-         call mpas_halo_exch_group_destroy(domain, 'physics:filtervar_prev')
-         call mpas_halo_exch_group_destroy(domain, 'physics:filtervar_curr')
-         call mpas_halo_exch_group_destroy(domain, 'physics:filtervar_next')
+         if (use_bl) call mpas_halo_exch_group_destroy(domain, 'physics:blten')
+         if (use_cu) call mpas_halo_exch_group_destroy(domain, 'physics:cuten')
+         if (use_fdda_uv) call mpas_halo_exch_group_destroy(domain, 'physics:uvfddaten')
+         if (use_filter) call mpas_halo_exch_group_destroy(domain, 'physics:filtervar_curr')
 #endif
 
          call mpas_halo_finalize(domain)
