@@ -1,886 +1,557 @@
-!==================================================================================================
- module mpas_atmphys_fdda
- use mpas_kind_types
- use mpas_derived_types
- use mpas_pool_routines
+! MPAS-A analysis and scale-selective nudging.
+! Based on O. Russell Bullock Jr.'s MPAS FDDA (2016), migrated and extended
+! by Yiyuan Cheng with spatial filtering, regional masks and layer selection.
+module mpas_atmphys_fdda
+   use mpas_kind_types
+   use mpas_derived_types
+   use mpas_pool_routines
+   use mpas_log, only: mpas_log_write
+   use mpas_timekeeping
+   use mpas_stream_manager, only: MPAS_stream_mgr_get_property
+   use mpas_dmpar, only: mpas_dmpar_sum_real_array
+   use mpas_constants, only: rvord
+   use mpas_geometry_utils, only: mpas_distance
+   use mpas_atmphys_diffusion, only: filter_fdda_tendency
+   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+   implicit none
+   private
+   public :: apply_fdda, guard_fdda_input
 
- use mpas_atmphys_constants
- use mpas_atmphys_utilities
- use mpas_atmphys_vars
- use mpas_geometry_utils, only: mpas_distance
-
- use diffusion_filter_coefficients
- 
-   !
-   ! Abstract interface for routine used to communicate halos of fields
-   ! in a named group
-   !
- 
- 
- implicit none
- private
- public:: apply_fdda
- 
 #include "mpas_halo_interface.inc"
 
- integer, private:: i,k
+   type :: selection
+      logical, pointer :: enabled, in_pbl
+      integer, pointer :: lower, upper
+      real(RKIND), pointer :: rate, z_start, z_full
+   end type
 
-!>\brief MPAS grid nudging.
-!>\author O. Russell Bullock Jr. (send comments to bullock.russell@epa.gov).
-!>\date 2016-03-30.
-!>
-!>\details
-!>
-!> subroutines in mpas_atmphys_fdda:
-!> ----------------------------------------------
-!> apply_fdda      : main fdda subroutine (called from subroutine physics_driver).
-!>
+contains
 
-!> add-ons and modifications to sourcecode:
-!> ----------------------------------------
-!>      Original sourcecode by O. Russell Bullock Jr. (bullock.russell@epa.gov) / 2016-03-30. 
-!>
-!>    * Added various controls for length-scaled FDDA application 
-!>      O. Russell Bullock Jr. (bullock.russell@epa.gov) / 2016-08-11. 
-!>    * Modified to only require reads of "fdda_new" data arrays.  "fdda_old" is initially 
-!>      set to initial conditions.  At end of FDDA data interval, "fdda_old" is set to 
-!>      "fdda_new" and updated "fdda_new" data comes from FDDA input stream.
-!>      O. Russell Bullock Jr. (bullock.russell@epa.gov) / 2016-08-30.
+   subroutine get_selection(configs, name, opts)
+      type(mpas_pool_type), intent(in) :: configs
+      character(*), intent(in) :: name
+      type(selection), intent(out) :: opts
+      character(len=32) :: key
 
+      key = 'config_fdda_'//name
+      call mpas_pool_get_config(configs, trim(key), opts%enabled)
+      call mpas_pool_get_config(configs, trim(key)//'_coef', opts%rate)
+      call mpas_pool_get_config(configs, trim(key)//'_in_pbl', opts%in_pbl)
+      call mpas_pool_get_config(configs, trim(key)//'_min_layer', opts%lower)
+      call mpas_pool_get_config(configs, trim(key)//'_max_layer', opts%upper)
+      call mpas_pool_get_config(configs, trim(key)//'_z_start', opts%z_start)
+      call mpas_pool_get_config(configs, trim(key)//'_z_full', opts%z_full)
+      if (.not. opts%enabled) return
+      if (opts%lower < 0 .or. opts%upper < 0 .or. (opts%upper > 0 .and. opts%upper <= opts%lower)) &
+         call fail(trim(key)//' requires 0 <= min_layer < max_layer or max_layer=0.')
+      if (.not. all(ieee_is_finite([opts%rate, opts%z_start, opts%z_full])) .or. opts%rate < 0 .or. &
+          opts%z_start < 0 .or. opts%z_full < opts%z_start) &
+         call fail(trim(key)//' requires a nonnegative rate and 0 <= z_start <= z_full in metres AGL.')
+   end subroutine
 
- contains
+   subroutine fail(message)
+      character(*), intent(in) :: message
+      call mpas_log_write('FDDA: '//message, messageType=MPAS_LOG_CRIT)
+   end subroutine
 
-!==================================================================================================
- subroutine apply_fdda(domain,exchange_halo_group,xtime_s,configs,mesh,state,time_lev,fdda,diag,diag_physics,tend_physics,its,ite)
-!==================================================================================================
- 
+   ! MPAS can issue only a warning when a variable is absent. Mark the
+   ! enabled arrays before each read so missing data cannot reuse a
+   ! previous record or silently turn into a zero forcing target.
+   subroutine guard_fdda_input(domain, restart, before_read)
+      type(domain_type), intent(inout) :: domain
+      logical, intent(in) :: restart, before_read
+      type(mpas_pool_type), pointer :: configs, fdda, mesh
+      character(len=StrKIND), pointer :: scheme
+      character(len=9) :: suffix
+      logical, pointer :: uv, t, q
+      integer, pointer :: nc
 
- !input variables:
- procedure (halo_exchange_routine) :: exchange_halo_group
- type(mpas_pool_type),intent(in):: configs
- type(mpas_pool_type),intent(in):: mesh
- type(mpas_pool_type),intent(in):: state
- 
- type(mpas_pool_type),intent(in):: diag
- type(mpas_pool_type),intent(in):: diag_physics
- real(kind=RKIND),intent(in):: xtime_s
- integer,intent(in):: time_lev
- integer,intent(in):: its,ite
- 
- !inout variables:
- type(domain_type),intent(inout):: domain
- type(mpas_pool_type),intent(inout):: fdda 
- type(mpas_pool_type),intent(inout):: tend_physics
- 
- !local pointers:
- integer,pointer:: index_qv,fdda_t_min_layer,fdda_q_min_layer,fdda_uv_min_layer,n_steps
- integer,pointer:: fdda_t_max_layer,fdda_q_max_layer,fdda_uv_max_layer
- integer,dimension(:),pointer :: kpbl
- integer,dimension(:),pointer :: nEdgesOnCell
- integer,dimension(:,:),pointer :: edgesOnCell,cellsOnEdge
- real(kind=RKIND),pointer:: fdda_t_coef,fdda_q_coef,fdda_uv_coef,areacellmax
- real(kind=RKIND),pointer:: fdda_int,fdda_scale_min,fdda_scale_max,sigma_gaussianfilter,filter_scale,dx_min
- real(kind=RKIND),pointer:: config_dt,sphere_radius
- real(kind=RKIND),pointer:: config_fdda_mask_lon0,config_fdda_mask_lat0
- real(kind=RKIND),pointer:: config_fdda_mask_radius,config_fdda_mask_transition
- real(kind=RKIND),pointer:: config_fdda_mask_radius_x,config_fdda_mask_radius_y
- real(kind=RKIND),pointer:: config_fdda_mask_rotation
- real(kind=RKIND),pointer:: config_fdda_mask_lon_min,config_fdda_mask_lon_max
- real(kind=RKIND),pointer:: config_fdda_mask_lat_min,config_fdda_mask_lat_max
- real(kind=RKIND),dimension(:),pointer    :: dcEdge,xCell,yCell,zCell,latCell,lonCell
- real(kind=RKIND),dimension(:),pointer    :: invAreaCell,dvEdge,invDcEdge
- real(kind=RKIND),dimension(:),pointer    :: p_dfilter
- real(kind=RKIND),dimension(:,:),pointer  :: rthfddaten,rqvfddaten
- real(kind=RKIND),dimension(:,:),pointer  :: rufddaten,rvfddaten
- real(kind=RKIND),dimension(:,:),pointer  :: qv_fdda_old,th_fdda_old,u_fdda_old,v_fdda_old
- real(kind=RKIND),dimension(:,:),pointer  :: qv_fdda_new,th_fdda_new,u_fdda_new,v_fdda_new
- real(kind=RKIND),dimension(:,:),pointer  :: edgesOnCell_sign
- real(kind=RKIND),dimension(:,:),pointer  :: filtervar_prev,filtervar_curr,filtervar_next,laplacian_term,filtered
- real(kind=RKIND),dimension(:,:),pointer  :: u,v
- real(kind=RKIND),dimension(:,:),pointer  :: qv
- real(kind=RKIND),dimension(:,:),pointer  :: theta_m
- real(kind=RKIND),dimension(:,:,:),pointer:: scalars
- logical,pointer:: fdda_t, fdda_t_in_pbl
- logical,pointer:: fdda_q, fdda_q_in_pbl
- logical,pointer:: fdda_uv,fdda_uv_in_pbl
- logical,pointer:: config_do_restart,on_a_sphere,config_fdda_region_mask
- logical,pointer:: nudging_with_spatial_filter,gaussian_filter,diffusion_filter
- logical,pointer:: diffusion_filter_anisotropic
-
- character (len=StrKIND), pointer:: fdda_scheme,filter_shape,config_fdda_mask_type
-
-!local variables:
- integer, pointer  :: nCells, nEdges, nVertLevels, maxEdges
- real(kind=RKIND)  :: tfrac, next_tfrac
- real(kind=RKIND)  :: t_target,q_target,u_target,v_target
- real(kind=RKIND)  :: rufddaten_temp,rvfddaten_temp,sum_weights,weights_insuccess,weights_success,distance_2cells,weight
- real(kind=RKIND)  :: sfac,dist_center,pi_rkind,lon0_rad,lat0_rad,lon_diff
- real(kind=RKIND)  :: east_dist,north_dist,ellipse_radius_x,ellipse_radius_y
- real(kind=RKIND)  :: box_lon_width,box_lon_center,box_lat_min,box_lat_max
- real(kind=RKIND)  :: box_lat_center,box_half_width_x,box_half_width_y
- real(kind=RKIND)  :: theta_p
- real(kind=RKIND)  :: edge_sign,inv_s_max,kappacell,kappacell1,kappacell2
- real(kind=RKIND), dimension(3) :: center_xyz, cell_xyz
- real(kind=RKIND), dimension(:), allocatable :: fdda_region_mask
-
- integer :: i,k,filter_iCell,diffusion_step,filter_iEdge,cell1,cell2
-
- logical :: first_call = .true.
-!local parameters:
- real(kind=RKIND),parameter:: rvrd   = R_v/R_d
-
-!==================================================================================================
-!  write(0,*) '--- enter apply_fdda:  at xtime_s = ',xtime_s
- call mpas_log_write('--- apply_fdda at the time step = $r', realArgs=(/xtime_s/))
-
- call mpas_pool_get_config(configs,'config_fdda_scheme' ,fdda_scheme )
-
- call mpas_pool_get_config(configs,'config_do_restart' ,config_do_restart )
- call mpas_pool_get_config(configs,'config_dt' ,config_dt )
- call mpas_pool_get_config(configs,'config_fdda_int',fdda_int)
- call mpas_pool_get_config(configs,'config_fdda_t',fdda_t)
- call mpas_pool_get_config(configs,'config_fdda_q',fdda_q)
- call mpas_pool_get_config(configs,'config_fdda_uv',fdda_uv)
- call mpas_pool_get_config(configs,'config_fdda_t_in_pbl',fdda_t_in_pbl)
- call mpas_pool_get_config(configs,'config_fdda_q_in_pbl',fdda_q_in_pbl)
- call mpas_pool_get_config(configs,'config_fdda_uv_in_pbl',fdda_uv_in_pbl)
- call mpas_pool_get_config(configs,'config_fdda_t_min_layer',fdda_t_min_layer)
- call mpas_pool_get_config(configs,'config_fdda_q_min_layer',fdda_q_min_layer)
- call mpas_pool_get_config(configs,'config_fdda_uv_min_layer',fdda_uv_min_layer)
- call mpas_pool_get_config(configs,'config_fdda_t_max_layer',fdda_t_max_layer)
- call mpas_pool_get_config(configs,'config_fdda_q_max_layer',fdda_q_max_layer)
- call mpas_pool_get_config(configs,'config_fdda_uv_max_layer',fdda_uv_max_layer)
- call mpas_pool_get_config(configs,'config_fdda_t_coef',fdda_t_coef)
- call mpas_pool_get_config(configs,'config_fdda_q_coef',fdda_q_coef)
- call mpas_pool_get_config(configs,'config_fdda_uv_coef',fdda_uv_coef)
- call mpas_pool_get_config(configs,'config_fdda_scale_min',fdda_scale_min)
- call mpas_pool_get_config(configs,'config_fdda_scale_max',fdda_scale_max)
- call mpas_pool_get_config(configs,'config_nudging_with_spatial_filter',nudging_with_spatial_filter)
- call mpas_pool_get_config(configs,'config_gaussian_filter',gaussian_filter)
- call mpas_pool_get_config(configs,'config_diffusion_filter',diffusion_filter)
- call mpas_pool_get_config(configs,'config_fdda_diffusion_anisotropic',diffusion_filter_anisotropic)
- call mpas_pool_get_config(configs,'sigma_gaussianfilter',sigma_gaussianfilter)
- call mpas_pool_get_config(configs,'config_filter_scale',filter_scale)
- call mpas_pool_get_config(configs,'config_dx_min',dx_min)
- call mpas_pool_get_config(configs,'config_n_steps',n_steps)
- call mpas_pool_get_config(configs,'config_filter_shape',filter_shape)
- call mpas_pool_get_config(configs,'config_areacellmax',areacellmax)
- call mpas_pool_get_config(configs,'config_fdda_region_mask',config_fdda_region_mask)
- call mpas_pool_get_config(configs,'config_fdda_mask_type',config_fdda_mask_type)
- call mpas_pool_get_config(configs,'config_fdda_mask_lon0',config_fdda_mask_lon0)
- call mpas_pool_get_config(configs,'config_fdda_mask_lat0',config_fdda_mask_lat0)
- call mpas_pool_get_config(configs,'config_fdda_mask_radius',config_fdda_mask_radius)
- call mpas_pool_get_config(configs,'config_fdda_mask_radius_x',config_fdda_mask_radius_x)
- call mpas_pool_get_config(configs,'config_fdda_mask_radius_y',config_fdda_mask_radius_y)
- call mpas_pool_get_config(configs,'config_fdda_mask_rotation',config_fdda_mask_rotation)
- call mpas_pool_get_config(configs,'config_fdda_mask_lon_min',config_fdda_mask_lon_min)
- call mpas_pool_get_config(configs,'config_fdda_mask_lon_max',config_fdda_mask_lon_max)
- call mpas_pool_get_config(configs,'config_fdda_mask_lat_min',config_fdda_mask_lat_min)
- call mpas_pool_get_config(configs,'config_fdda_mask_lat_max',config_fdda_mask_lat_max)
- call mpas_pool_get_config(configs,'config_fdda_mask_transition',config_fdda_mask_transition)
-
- call mpas_pool_get_array(fdda,'qv_fdda_old',qv_fdda_old)
- call mpas_pool_get_array(fdda,'th_fdda_old',th_fdda_old)
- call mpas_pool_get_array(fdda,'u_fdda_old', u_fdda_old )
- call mpas_pool_get_array(fdda,'v_fdda_old', v_fdda_old )
- call mpas_pool_get_array(fdda,'qv_fdda_new',qv_fdda_new)
- call mpas_pool_get_array(fdda,'th_fdda_new',th_fdda_new)
- call mpas_pool_get_array(fdda,'u_fdda_new', u_fdda_new )
- call mpas_pool_get_array(fdda,'v_fdda_new', v_fdda_new )
- call mpas_pool_get_array(tend_physics,'filtervar_prev', filtervar_prev )
- call mpas_pool_get_array(tend_physics,'filtervar_curr', filtervar_curr )
- call mpas_pool_get_array(tend_physics,'filtervar_next', filtervar_next )
- call mpas_pool_get_array(tend_physics,'laplacian_term', laplacian_term )
- call mpas_pool_get_array(tend_physics,'filtered', filtered )
- call mpas_pool_get_array(tend_physics,'rthfddaten',rthfddaten)
- call mpas_pool_get_array(tend_physics,'rqvfddaten',rqvfddaten)
- call mpas_pool_get_array(tend_physics,'rufddaten' ,rufddaten )
- call mpas_pool_get_array(tend_physics,'rvfddaten' ,rvfddaten )
- call mpas_pool_get_array(mesh,'dcEdge',dcEdge)
- call mpas_pool_get_array(mesh,'xCell',xCell)
- call mpas_pool_get_array(mesh,'yCell',yCell)
- call mpas_pool_get_array(mesh,'zCell',zCell)
- call mpas_pool_get_array(mesh,'latCell',latCell)
- call mpas_pool_get_array(mesh,'lonCell',lonCell)
- call mpas_pool_get_array(mesh,'nEdgesOnCell',nEdgesOnCell)
- call mpas_pool_get_array(mesh,'edgesOnCell',edgesOnCell)
- call mpas_pool_get_array(mesh,'invAreaCell',invAreaCell)
- call mpas_pool_get_array(mesh,'edgesOnCell_sign',edgesOnCell_sign)
- call mpas_pool_get_array(mesh,'dvEdge',dvEdge)
- call mpas_pool_get_array(mesh,'invDcEdge',invDcEdge)
- call mpas_pool_get_array(mesh,'cellsOnEdge',cellsOnEdge)
- call mpas_pool_get_array(diag_physics,'kpbl',kpbl)
- call mpas_pool_get_array(diag,'uReconstructZonal'     ,u)
- call mpas_pool_get_array(diag,'uReconstructMeridional',v)
- 
- call mpas_pool_get_dimension(state,'index_qv',index_qv)
-
- call mpas_pool_get_dimension(mesh, 'nCells', nCells)
- call mpas_pool_get_dimension(mesh, 'nVertLevels', nVertLevels)
- call mpas_pool_get_dimension(mesh, 'nEdges', nEdges)
- call mpas_pool_get_dimension(mesh, 'maxEdges', maxEdges)
-
- call mpas_pool_get_config(mesh, 'on_a_sphere', on_a_sphere)
- call mpas_pool_get_config(mesh, 'sphere_radius', sphere_radius)
-
- call mpas_pool_get_array(state,'theta_m',theta_m,time_lev)
- call mpas_pool_get_array(state,'scalars',scalars,time_lev)
- qv => scalars(index_qv,:,:)
-
-! build the horizontal FDDA mask, using 1.0 inside the selected region and 0.0 outside
- if (config_fdda_region_mask) then
-   if (.not. allocated(fdda_region_mask)) allocate(fdda_region_mask(nCells))
-      pi_rkind = acos(-1.0_RKIND)
-      lon0_rad = config_fdda_mask_lon0 * pi_rkind / 180.0_RKIND
-      lat0_rad = config_fdda_mask_lat0 * pi_rkind / 180.0_RKIND
-
-      select case (trim(config_fdda_mask_type))
-         case ("scaled")
-            do i = 1, nCells
-               fdda_region_mask(i) = resolution_taper_weight(dcEdge(i), fdda_scale_min, fdda_scale_max)
-            enddo
-
-         case ("circle")
-            center_xyz(1) = sphere_radius * cos(lat0_rad) * cos(lon0_rad)
-            center_xyz(2) = sphere_radius * cos(lat0_rad) * sin(lon0_rad)
-            center_xyz(3) = sphere_radius * sin(lat0_rad)
-
-            do i = 1, nCells
-               cell_xyz(1) = xCell(i)
-               cell_xyz(2) = yCell(i)
-               cell_xyz(3) = zCell(i)
-               dist_center = mpas_distance(cell_xyz, center_xyz, on_a_sphere)
-               fdda_region_mask(i) = radial_taper_weight(dist_center, config_fdda_mask_radius, &
-                                                       config_fdda_mask_transition)
-            enddo
-
-         case ("ellipse")
-            ellipse_radius_x = config_fdda_mask_radius_x
-            ellipse_radius_y = config_fdda_mask_radius_y
-            if (ellipse_radius_x <= 0.0_RKIND) ellipse_radius_x = config_fdda_mask_radius
-            if (ellipse_radius_y <= 0.0_RKIND) ellipse_radius_y = config_fdda_mask_radius
-
-            do i = 1, nCells
-               lon_diff = shortest_lon_diff_rad(lonCell(i), lon0_rad)
-               east_dist = sphere_radius * cos(lat0_rad) * lon_diff
-               north_dist = sphere_radius * (latCell(i) - lat0_rad)
-               fdda_region_mask(i) = ellipse_taper_weight(east_dist, north_dist, &
-                    ellipse_radius_x, ellipse_radius_y, config_fdda_mask_rotation, &
-                    config_fdda_mask_transition)
-            enddo
-
-         case ("box")
-            box_lon_width = config_fdda_mask_lon_max - config_fdda_mask_lon_min
-            if (box_lon_width < 0.0_RKIND) box_lon_width = box_lon_width + 360.0_RKIND
-            if (box_lon_width <= 0.0_RKIND) box_lon_width = 360.0_RKIND
-            box_lon_center = wrap_lon_rad((config_fdda_mask_lon_min + 0.5_RKIND * box_lon_width) * &
-                 pi_rkind / 180.0_RKIND)
-            box_lon_width = box_lon_width * pi_rkind / 180.0_RKIND
-
-            box_lat_min = min(config_fdda_mask_lat_min, config_fdda_mask_lat_max) * pi_rkind / 180.0_RKIND
-            box_lat_max = max(config_fdda_mask_lat_min, config_fdda_mask_lat_max) * pi_rkind / 180.0_RKIND
-            box_lat_center = 0.5_RKIND * (box_lat_min + box_lat_max)
-            box_half_width_x = 0.5_RKIND * sphere_radius * abs(cos(box_lat_center)) * box_lon_width
-            box_half_width_y = 0.5_RKIND * sphere_radius * max(0.0_RKIND, box_lat_max - box_lat_min)
-
-            do i = 1, nCells
-               lon_diff = shortest_lon_diff_rad(lonCell(i), box_lon_center)
-               east_dist = sphere_radius * cos(box_lat_center) * lon_diff
-               north_dist = sphere_radius * (latCell(i) - box_lat_center)
-               fdda_region_mask(i) = box_taper_weight(east_dist, north_dist, &
-                    box_half_width_x, box_half_width_y, config_fdda_mask_transition)
-            enddo
-
-         case default
-            call mpas_log_write('WARNING: unknown config_fdda_mask_type; FDDA region mask is set to one.')
-            fdda_region_mask(:) = 1.0_RKIND
-      end select
- endif
-
-!check to see if 'old' FDDA target values need to be defined from initial conditions
- if(first_call .and. .not. config_do_restart) then
-    qv_fdda_old = qv
-    th_fdda_old = theta_m / (1._RKIND + rvrd * qv)
-    !  th_fdda_old = theta_m
-    u_fdda_old  = u
-    v_fdda_old  = v
-    first_call  = .false.
- endif
-
-
- !calculate time fraction within FDDA target data interval
- tfrac = mod(xtime_s,fdda_int)/fdda_int
- next_tfrac = mod(xtime_s+config_dt,fdda_int)/fdda_int
- call mpas_log_write('----- check in tfrac = $r', realArgs=(/tfrac/))
- call mpas_log_write('----- check in next tfrac = $r', realArgs=(/next_tfrac/))
- fdda_select: select case(fdda_scheme)
-
-    case ("scaled")
-
-       DO i=its,ite
-
-          if (config_fdda_region_mask .and. trim(config_fdda_mask_type) == "scaled") then
-             sfac = 1.0_RKIND
-          else
-             sfac = resolution_taper_weight(dcEdge(i), fdda_scale_min, fdda_scale_max)
-          endif
-
-       DO k=kts,kte
-         !  theta_p = theta_m(k,i) / (1._RKIND + rvrd * qv(k,i))
-         ! Theta_m is already the moisture potential temperature, don't add rvrd to theta_p or it will cause instability
-         theta_p = theta_m(k,i)
-         
-         if (fdda_t .and. fdda_layer_enabled(k, fdda_t_min_layer, fdda_t_max_layer) .and. &
-             (fdda_t_in_pbl .or. k.gt.kpbl(i))) then
-            t_target = (1.0-tfrac)*th_fdda_old(k,i)+tfrac*th_fdda_new(k,i)
-            rthfddaten(k,i) = fdda_t_coef * ( t_target - theta_p ) * sfac
+      configs => domain%blocklist%configs
+      call mpas_pool_get_config(configs, 'config_fdda_scheme', scheme)
+      if (scheme == 'off') return
+      call mpas_pool_get_config(configs, 'config_fdda_uv', uv)
+      call mpas_pool_get_config(configs, 'config_fdda_t', t)
+      call mpas_pool_get_config(configs, 'config_fdda_q', q)
+      call mpas_pool_get_subpool(domain%blocklist%structs, 'mesh', mesh)
+      call mpas_pool_get_dimension(mesh, 'nCellsSolve', nc)
+      call mpas_pool_get_subpool(domain%blocklist%structs, 'fdda', fdda)
+      suffix = merge('_fdda_old','_fdda_new',restart)
+      if (uv) then
+         call check_field('u'//suffix)
+         call check_field('v'//suffix)
+      end if
+      if (t) call check_field('th'//suffix)
+      if (q) call check_field('qv'//suffix)
+   contains
+      subroutine check_field(name)
+         character(*), intent(in) :: name
+         real(RKIND), pointer :: target(:,:)
+         call mpas_pool_get_array(fdda, name, target)
+         if (before_read) then
+            target(:,1:nc) = huge(1.0_RKIND)
          else
-             rthfddaten(k,i) = 0.
-            endif
-            
-            if (fdda_q .and. fdda_layer_enabled(k, fdda_q_min_layer, fdda_q_max_layer) .and. &
-                (fdda_q_in_pbl .or. k.gt.kpbl(i))) then
-               q_target = (1.0-tfrac)*qv_fdda_old(k,i)+tfrac*qv_fdda_new(k,i)
-               rqvfddaten(k,i) = fdda_q_coef * ( q_target - qv(k,i) ) * sfac
-            else
-               rqvfddaten(k,i) = 0.
-            endif
-            
-            if (fdda_uv .and. fdda_layer_enabled(k, fdda_uv_min_layer, fdda_uv_max_layer) .and. &
-                (fdda_uv_in_pbl .or. k.gt.kpbl(i))) then
-               u_target = (1.0-tfrac)*u_fdda_old(k,i)+tfrac*u_fdda_new(k,i)
-               rufddaten(k,i) = fdda_uv_coef * ( u_target - u(k,i) ) * sfac
-               v_target = (1.0-tfrac)*v_fdda_old(k,i)+tfrac*v_fdda_new(k,i)
-               rvfddaten(k,i) = fdda_uv_coef * ( v_target - v(k,i) ) * sfac
-            else
-               rufddaten(k,i) = 0.
-               rvfddaten(k,i) = 0.
-            endif
-            
-         ENDDO
-       ENDDO
+            if (.not. all(ieee_is_finite(target(:,1:nc)))) call fail('Nonfinite values in '//name)
+            ! Includes the default NetCDF floating-point fill value (~9.97e36).
+            if (any(abs(target(:,1:nc)) >= 1.e30_RKIND)) call fail('Missing variable or fill values in '//name)
+         end if
+      end subroutine
+   end subroutine guard_fdda_input
 
-      case("analysis")
-         
-         DO i=its,ite
-            DO k=kts,kte
-               
-          ! Theta_m is already the moisture potential temperature, don't add rvrd to theta_p or it will cause instability
-          !  theta_p = theta_m(k,i) / (1._RKIND + rvrd * qv(k,i))
-          theta_p = theta_m(k,i)
+   ! The timestamp labels the beginning of the interpolation window. Per
+   ! the original preprocessing convention its payload is the NEXT target.
+   subroutine forcing_phase(domain, stamp, interval, first, restart, fraction, advance)
+      type(domain_type), intent(inout) :: domain
+      character(*), intent(in) :: stamp
+      real(RKIND), intent(in) :: interval
+      logical, intent(in) :: first, restart
+      real(RKIND), intent(out) :: fraction
+      logical, intent(out) :: advance
+      type(MPAS_Time_Type) :: origin, now, finish
+      type(MPAS_TimeInterval_Type) :: period, step, cadence
+      character(len=StrKIND) :: text
+      integer :: ierr
+      real(RKIND) :: elapsed
 
-          if (fdda_t .and. fdda_layer_enabled(k, fdda_t_min_layer, fdda_t_max_layer) .and. &
-              (fdda_t_in_pbl .or. k.gt.kpbl(i))) then
-             t_target = (1.0-tfrac)*th_fdda_old(k,i)+tfrac*th_fdda_new(k,i)
-             rthfddaten(k,i) = fdda_t_coef * ( t_target - theta_p )
-          else
-             rthfddaten(k,i) = 0.
-          endif
+      if (len_trim(stamp) == 0) call fail('No fdda input was read. Check streams.atmosphere and the reference time.')
+      if (.not. ieee_is_finite(interval) .or. interval <= 0) call fail('config_fdda_int must be positive.')
+      call mpas_set_time(origin, dateTimeString=stamp, ierr=ierr)
+      if (ierr /= 0) call fail('Invalid fdda timestamp '//trim(stamp))
+      call mpas_set_timeInterval(period, dt=interval, ierr=ierr)
+      if (ierr /= 0) call fail('Invalid config_fdda_int.')
+      now = mpas_get_clock_time(domain%clock, MPAS_NOW, ierr)
+      step = mpas_get_clock_timestep(domain%clock, ierr)
+      finish = origin + period
+      if (first) then
+         call MPAS_stream_mgr_get_property(domain%streamManager, 'fdda', MPAS_STREAM_PROPERTY_RECORD_INTV, &
+                                           text, direction=MPAS_STREAM_INPUT, ierr=ierr)
+         if (ierr /= 0 .or. trim(text) == 'none') call fail('Set an input_interval for the fdda stream.')
+         call mpas_set_timeInterval(cadence, timeString=text, ierr=ierr)
+         if (ierr /= 0) call fail('Cannot parse the fdda record interval.')
+         if (period /= cadence) call fail('config_fdda_int must match the fdda input record interval.')
+         if (step >= period) call fail('Use a model step shorter than config_fdda_int.')
+         if (.not. restart .and. now /= origin) call fail('Align the cold start with an fdda input time.')
+      end if
+      if (now < origin .or. now >= finish) call fail('Model time outside the fdda window starting '//trim(stamp))
+      call mpas_get_timeInterval(now - origin, dt=elapsed, ierr=ierr)
+      if (ierr /= 0) call fail('Cannot compute elapsed time in fdda window.')
+      fraction = elapsed / interval
+      ! Compare clock values, not rounded single-precision seconds. Save the
+      ! left endpoint before the next stream read and any boundary restart.
+      advance = (now + step >= finish)
+   end subroutine
 
-          if (fdda_q .and. fdda_layer_enabled(k, fdda_q_min_layer, fdda_q_max_layer) .and. &
-              (fdda_q_in_pbl .or. k.gt.kpbl(i))) then
-             q_target = (1.0-tfrac)*qv_fdda_old(k,i)+tfrac*qv_fdda_new(k,i)
-             rqvfddaten(k,i) = fdda_q_coef * ( q_target - qv(k,i) )
-          else
-             rqvfddaten(k,i) = 0.
-          endif
+   ! One call per MPI rank, outside worksharing regions. Every rank enters
+   ! the same sequence of collectives irrespective of its local mask.
+   subroutine apply_fdda(domain, exchange_halo_group, stamp, itimestep)
+      type(domain_type), intent(inout) :: domain
+      procedure(halo_exchange_routine) :: exchange_halo_group
+      character(*), intent(in) :: stamp
+      integer, intent(in) :: itimestep
+      type(block_type), pointer :: block
+      type(mpas_pool_type), pointer :: configs, mesh, state, diag, diag_physics, tend_physics, fdda
+      type(selection) :: uv, t, q
+      character(len=StrKIND), pointer :: scheme, les, pbl
+      logical, pointer :: restart, spatial, diffusion, legacy, mean_mode
+      logical :: first, advance, cold, use_pbl
+      integer, pointer :: index_qv, nc, nz
+      integer, dimension(:), pointer :: kpbl
+      real(RKIND), pointer :: interval
+      real(RKIND), dimension(:,:), pointer :: u, v, theta_m, qv, zgrid
+      real(RKIND), dimension(:,:,:), pointer :: scalars
+      real(RKIND), dimension(:), pointer :: area
+      real(RKIND), allocatable :: mask(:)
+      real(RKIND) :: fraction
 
-          if (fdda_uv .and. fdda_layer_enabled(k, fdda_uv_min_layer, fdda_uv_max_layer) .and. &
-              (fdda_uv_in_pbl .or. k.gt.kpbl(i))) then
-             u_target = (1.0-tfrac)*u_fdda_old(k,i)+tfrac*u_fdda_new(k,i)
-             rufddaten(k,i) = fdda_uv_coef * ( u_target - u(k,i) )
-             v_target = (1.0-tfrac)*v_fdda_old(k,i)+tfrac*v_fdda_new(k,i)
-             rvfddaten(k,i) = fdda_uv_coef * ( v_target - v(k,i) )
-          else
-             rufddaten(k,i) = 0.
-             rvfddaten(k,i) = 0.
-          endif
+      block => domain%blocklist
+      configs => block%configs
+      call mpas_pool_get_config(configs, 'config_fdda_scheme', scheme)
+      if (scheme == 'off') return
+      if (scheme /= 'analysis' .and. scheme /= 'scaled') call fail('Unknown config_fdda_scheme: '//trim(scheme))
+      if (associated(block%next)) call fail('Use one local block per MPI rank for synchronized filtering.')
+      first = itimestep == 1
+      call mpas_pool_get_config(configs, 'config_do_restart', restart)
+      call mpas_pool_get_config(configs, 'config_fdda_int', interval)
+      call mpas_pool_get_config(configs, 'config_les_model', les)
+      call mpas_pool_get_config(configs, 'config_pbl_scheme', pbl)
+      call mpas_pool_get_config(configs, 'config_nudging_with_spatial_filter', spatial)
+      call mpas_pool_get_config(configs, 'config_diffusion_filter', diffusion)
+      call mpas_pool_get_config(configs, 'config_gaussian_filter', legacy)
+      call mpas_pool_get_config(configs, 'config_fdda_horizontal_mean', mean_mode)
+      if (legacy) call fail("Direct Gaussian convolution was retired. Set config_gaussian_filter=.false., "// &
+            "config_diffusion_filter=.true., config_nudging_with_spatial_filter=.true. and config_filter_shape='gaussian'.")
+      if (spatial .and. .not. diffusion) call fail('Spatial filtering requires config_diffusion_filter=.true.')
+      if (mean_mode .and. spatial) call fail('Select horizontal mean or diffusion, not both.')
+      call get_selection(configs, 'uv', uv)
+      call get_selection(configs, 't', t)
+      call get_selection(configs, 'q', q)
+      call forcing_phase(domain, stamp, interval, first, restart, fraction, advance)
+      cold = first .and. .not. restart
 
-            ENDDO
-         ENDDO
+      call mpas_pool_get_subpool(block%structs, 'mesh', mesh)
+      call mpas_pool_get_subpool(block%structs, 'state', state)
+      call mpas_pool_get_subpool(block%structs, 'diag', diag)
+      call mpas_pool_get_subpool(block%structs, 'fdda', fdda)
+      call mpas_pool_get_subpool(block%structs, 'tend_physics', tend_physics)
+      call mpas_pool_get_dimension(mesh, 'nCellsSolve', nc)
+      call mpas_pool_get_dimension(mesh, 'nVertLevels', nz)
+      call mpas_pool_get_array(mesh, 'zgrid', zgrid)
+      call mpas_pool_get_array(mesh, 'areaCell', area)
+      call mpas_pool_get_array(diag, 'uReconstructZonal', u)
+      call mpas_pool_get_array(diag, 'uReconstructMeridional', v)
+      call mpas_pool_get_array(state, 'theta_m', theta_m, 1)
+      call mpas_pool_get_array(state, 'scalars', scalars, 1)
+      call mpas_pool_get_dimension(state, 'index_qv', index_qv)
+      if (index_qv < 1 .or. index_qv > size(scalars,1)) call fail('This build requires an active water vapor scalar.')
+      qv => scalars(index_qv,:,:)
 
-    case default
+      ! Do not even request kpbl when the diagnostic is not populated.
+      use_pbl = les == 'none' .and. (pbl == 'bl_mynn' .or. pbl == 'bl_ysu')
+      nullify(kpbl)
+      if (use_pbl) then
+         call mpas_pool_get_subpool(block%structs, 'diag_physics', diag_physics)
+         call mpas_pool_get_array(diag_physics, 'kpbl', kpbl)
+         if (.not. associated(kpbl)) call fail('PBL scheme selected without a kpbl diagnostic.')
+      else if (first) then
+         if ((uv%enabled .and. .not. uv%in_pbl) .or. (t%enabled .and. .not. t%in_pbl) .or. &
+             (q%enabled .and. .not. q%in_pbl)) &
+            call mpas_log_write('FDDA: ignoring legacy PBL exclusions in LES or without a PBL scheme. '// &
+               'Use z_start and z_full in metres AGL.', messageType=MPAS_LOG_WARN)
+      end if
 
- end select fdda_select
+      allocate(mask(nc))
+      call horizontal_weights(configs, mesh, scheme, mask)
+      if (first) call mpas_log_write('FDDA: active, first window starts at '//trim(stamp)//', fraction $r', &
+                                     realArgs=(/fraction/))
+      call component('u', 'rufddaten', uv, u)
+      call component('v', 'rvfddaten', uv, v)
+      call component('th', 'rthfddaten', t, theta_m)
+      call component('qv', 'rqvfddaten', q, qv)
 
-if (nudging_with_spatial_filter) then
-   ! spatial Filter wih low pass gaussian filter based on distance added by yycheng 2025.02
+   contains
+      subroutine component(name, tendency, opts, model)
+         character(*), intent(in) :: name, tendency
+         type(selection), intent(in) :: opts
+         real(RKIND), intent(in) :: model(:,:)
+         real(RKIND), dimension(:,:), pointer :: old, new, field
+         real(RKIND) :: value, agl
+         integer :: i, k, lowest
 
-   if (gaussian_filter) then
-      ! gaussian filter based on distance over the block, for test the following diffusion-based type
-      call mpas_log_write('--- apply gaussian filter for u & v')
-      weights_insuccess = 0.
-      weights_success   = 0.
+         call mpas_pool_get_array(tend_physics, tendency, field)
+         field(:,:) = 0.0_RKIND
+         if (.not. opts%enabled) return
+         call mpas_pool_get_array(fdda, name//'_fdda_old', old)
+         call mpas_pool_get_array(fdda, name//'_fdda_new', new)
+         do i=1,nc
+            do k=1,nz
+               value = model(k,i)
+               ! th_fdda_* contains dry potential temperature. The coupled
+               ! tendency is converted to theta_m once in todynamics.
+               if (name == 'th') value = value / (1.0_RKIND + rvord*qv(k,i))
+               if (cold) old(k,i) = value
+               field(k,i) = opts%rate * ((old(k,i)-value) + fraction*(new(k,i)-old(k,i)))
+            end do
+         end do
+         if (advance) old(:,1:nc) = new(:,1:nc)
+         if (.not. all(ieee_is_finite(field(:,1:nc)))) call fail('Nonfinite raw tendency for '//name)
 
-      DO k=kts,kte
-         DO i=its,ite
-            
-            ! apply over rufddaten rvfddaten
-            sum_weights    = 0.
-            rufddaten_temp = 0.
-            rvfddaten_temp = 0.
-            DO filter_iCell=its,ite
-               ! filter weight based on distance
-               distance_2cells = sqrt( (xCell(i) - xCell(filter_iCell))**2 + &
-               (yCell(i) - yCell(filter_iCell))**2 + &
-               (zCell(i) - zCell(filter_iCell))**2 )
-               weight = exp(-0.5 * distance_2cells ** 2 / sigma_gaussianfilter **2)
-               rufddaten_temp = rufddaten_temp + rufddaten(k,filter_iCell) * weight
-               rvfddaten_temp = rvfddaten_temp + rvfddaten(k,filter_iCell) * weight
-               sum_weights = sum_weights + weight
-               sum_weights = sum_weights + 1
-               ! call mpas_log_write('> loop filter cells')
-            ENDDO
-            if (sum_weights > 0.0) then
-               rufddaten(k,i) =  rufddaten_temp / sum_weights
-               rvfddaten(k,i)  = rvfddaten_temp / sum_weights
-               weights_success = weights_success + 1.
-            else
-               weights_insuccess = weights_insuccess + 1.
-            endif
+         if (mean_mode) then
+            call mean_tendency(domain, area, field, nc, nz)
+         else if (spatial) then
+            call filter_fdda_tendency(domain, exchange_halo_group, mesh, tend_physics, configs, field, 1, nc, 1, nz)
+         end if
 
-         ENDDO
-      ENDDO
+         ! Constrain the large-scale increment, never the input state.
+         ! Multiplying smooth weights twice would distort their transition.
+         do i=1,nc
+            lowest = opts%lower
+            if (use_pbl .and. .not. opts%in_pbl) lowest = max(lowest, kpbl(i))
+            do k=1,nz
+               if (k <= lowest .or. (opts%upper > 0 .and. k > opts%upper)) then
+                  field(k,i) = 0.0_RKIND
+               else
+                  agl = 0.5_RKIND*(zgrid(k,i) + zgrid(k+1,i)) - zgrid(1,i)
+                  field(k,i) = field(k,i)*mask(i)*height_weight(agl, opts%z_start, opts%z_full)
+               end if
+            end do
+         end do
+      end subroutine
+   end subroutine apply_fdda
 
-      ! call mpas_log_write('> check block filter application rate = $r', realArgs=(/weights_success / (weights_insuccess + weights_success)/))
-      ! call mpas_log_write('> check block filter application success number = $r', realArgs=(/weights_success/))
-      ! call mpas_log_write('> check block filter application insuccess number = $r', realArgs=(/weights_insuccess/))
-   endif
-   
-   
-   if (diffusion_filter) then
-      ! diffusion-based filter from Grooms et al. 2021
-      call mpas_log_write('> start diffusion-based filter')
-      
-      ! The default Laplacian is isotropic. When requested, the anisotropic coefficient
-      ! is scaled by Cell area to keep a similar filter scale across variable-resolution meshes.
-      
+   pure real(RKIND) function height_weight(z, start, full) result(weight)
+      real(RKIND), intent(in) :: z, start, full
+      if (z >= full) then
+         weight = 1.0_RKIND
+      else if (z <= start) then
+         weight = 0.0_RKIND
+      else
+         weight = 0.5_RKIND * (1.0_RKIND - cos(acos(-1.0_RKIND)*(z-start)/(full-start)))
+      end if
+   end function
 
-      allocate(p_dfilter(n_steps+1))
+   ! Average errors over the whole domain on each model level. On flat,
+   ! homogeneous terrain this leaves the horizontal fluctuations unforced.
+   subroutine mean_tendency(domain, area, field, nc, nz)
+      type(domain_type), intent(in) :: domain
+      real(RKIND), intent(in) :: area(:)
+      real(RKIND), intent(inout) :: field(:,:)
+      integer, intent(in) :: nc, nz
+      real(R8KIND) :: sums(nz+1)
+      real(RKIND) :: totals(nz+1)
+      integer :: i
 
-      call compute_filter_coefficients(n_steps, filter_scale, dx_min, filter_shape, p_dfilter)
-      
-      if (fdda_uv) then
-         !----------- apply diffusion-based filter : rufddaten -----------!
-         filtered(:,:)       = 0._RKIND
-         filtervar_prev(:,:) = 0._RKIND
-         filtervar_curr(:,:) = 0._RKIND
-         filtervar_next(:,:) = 0._RKIND
-         laplacian_term(:,:) = 0._RKIND
-         call mpas_log_write('Max rufddaten before filter : $r', realArgs=(/maxval(rufddaten)/))
-         call apply_diffusion_based_filter(domain, exchange_halo_group, its, ite, kts, kte, dx_min, p_dfilter, n_steps, areacellmax, invAreaCell, nEdgesOnCell, &
-                        edgesOnCell, edgesOnCell_sign, dvEdge, invDcEdge, cellsOnEdge, &
-                        rufddaten, filtered, filtervar_prev, filtervar_curr, filtervar_next, laplacian_term, fdda_uv, fdda_t, fdda_q, &
-                        diffusion_filter_anisotropic)
-                        
-         !----------- apply diffusion-based filter : rvfddaten -----------!
-         filtered(:,:)       = 0._RKIND
-         filtervar_prev(:,:) = 0._RKIND
-         filtervar_curr(:,:) = 0._RKIND
-         filtervar_next(:,:) = 0._RKIND
-         laplacian_term(:,:) = 0._RKIND
-         call mpas_log_write('Max rvfddaten before filter : $r', realArgs=(/maxval(rvfddaten)/))
-         call apply_diffusion_based_filter(domain, exchange_halo_group, its, ite, kts, kte, dx_min, p_dfilter, n_steps, areacellmax, invAreaCell, nEdgesOnCell, &
-                        edgesOnCell, edgesOnCell_sign, dvEdge, invDcEdge, cellsOnEdge, &
-                        rvfddaten, filtered, filtervar_prev, filtervar_curr, filtervar_next, laplacian_term, fdda_uv, fdda_t, fdda_q, &
-                        diffusion_filter_anisotropic)
-
-      endif
-                     
-      if (fdda_t) then
-         !----------- apply diffusion-based filter : rvfddaten -----------!
-         filtered(:,:)       = 0._RKIND
-         filtervar_prev(:,:) = 0._RKIND
-         filtervar_curr(:,:) = 0._RKIND
-         filtervar_next(:,:) = 0._RKIND
-         laplacian_term(:,:) = 0._RKIND
-         call mpas_log_write('Max rthfddaten before filter : $r', realArgs=(/maxval(rthfddaten)/))
-         call apply_diffusion_based_filter(domain, exchange_halo_group, its, ite, kts, kte, dx_min, p_dfilter, n_steps, areacellmax, invAreaCell, nEdgesOnCell, &
-                        edgesOnCell, edgesOnCell_sign, dvEdge, invDcEdge, cellsOnEdge, &
-                        rthfddaten, filtered, filtervar_prev, filtervar_curr, filtervar_next, laplacian_term, fdda_uv, fdda_t, fdda_q, &
-                        diffusion_filter_anisotropic)
-      endif
-      
-      if (fdda_q) then
-         !----------- apply diffusion-based filter : rqvfddaten -----------!
-         filtered(:,:)       = 0._RKIND
-         filtervar_prev(:,:) = 0._RKIND
-         filtervar_curr(:,:) = 0._RKIND
-         filtervar_next(:,:) = 0._RKIND
-         laplacian_term(:,:) = 0._RKIND
-         call mpas_log_write('Max rqvfddaten before filter : $r', realArgs=(/maxval(rqvfddaten)/))
-         call apply_diffusion_based_filter(domain, exchange_halo_group, its, ite, kts, kte, dx_min, p_dfilter, n_steps, areacellmax, invAreaCell, nEdgesOnCell, &
-                        edgesOnCell, edgesOnCell_sign, dvEdge, invDcEdge, cellsOnEdge, &
-                        rqvfddaten, filtered, filtervar_prev, filtervar_curr, filtervar_next, laplacian_term, fdda_uv, fdda_t, fdda_q, &
-                        diffusion_filter_anisotropic)
-      endif
-
-      deallocate(p_dfilter)
-   endif
-endif
-
- ! re-apply region mask after spatial filtering so outside-mask tendency remains zero
-if (config_fdda_region_mask) then
-   if (fdda_uv) then
-      call apply_region_mask_to_tendency(rufddaten, fdda_region_mask, its, ite, kts, kte)
-      call apply_region_mask_to_tendency(rvfddaten, fdda_region_mask, its, ite, kts, kte)
-   endif
-   if (fdda_t) then
-      call apply_region_mask_to_tendency(rthfddaten, fdda_region_mask, its, ite, kts, kte)
-   endif
-   if (fdda_q) then
-      call apply_region_mask_to_tendency(rqvfddaten, fdda_region_mask, its, ite, kts, kte)
-   endif
-endif
-
-
-!check to see if this is the last time step within the current FDDA target data interval and 
-!if so, save the current "new" targets as the "old" targets for the next time step
- if(mod(xtime_s+config_dt,fdda_int)/fdda_int .lt. tfrac) then
-    th_fdda_old = th_fdda_new
-    qv_fdda_old = qv_fdda_new
-    u_fdda_old  = u_fdda_new
-    v_fdda_old  = v_fdda_new
-   !  write(0,*) '--- exit apply_fdda'
-    call mpas_log_write('***** apply_fdda at the last time step, get new targets next!')
-    
-    !  deallocate(th_fdda_new)
-    !  deallocate(qv_fdda_new)
-    !  deallocate(u_fdda_new)
-    !  deallocate(v_fdda_new)
-   endif
-   
-   ! write(0,*) '--- exit apply_fdda'
-   call mpas_log_write('--- exit apply_fdda')
-   
- end subroutine apply_fdda
-
-
-
-pure logical function fdda_layer_enabled(k, min_layer, max_layer)
-   implicit none
-   integer, intent(in) :: k, min_layer, max_layer
-
-   fdda_layer_enabled = k > min_layer
-   if (max_layer > 0) fdda_layer_enabled = fdda_layer_enabled .and. k <= max_layer
-end function fdda_layer_enabled
+      sums = 0.0_R8KIND
+      do i=1,nc
+         sums(1:nz) = sums(1:nz) + real(area(i),R8KIND)*real(field(:,i),R8KIND)
+         sums(nz+1) = sums(nz+1) + real(area(i),R8KIND)
+      end do
+      call mpas_dmpar_sum_real_array(domain%dminfo, nz+1, real(sums,RKIND), totals)
+      if (totals(nz+1) <= 0) call fail('Nonpositive total cell area.')
+      do i=1,nc
+         field(:,i) = totals(1:nz)/totals(nz+1)
+      end do
+   end subroutine
 
 
-pure real(kind=RKIND) function resolution_taper_weight(dx, scale_min, scale_max)
-   implicit none
-   real(kind=RKIND), intent(in) :: dx, scale_min, scale_max
+   subroutine horizontal_weights(configs, mesh, scheme, weights)
+      type(mpas_pool_type), intent(in) :: configs, mesh
+      character(*), intent(in) :: scheme
+      real(RKIND), intent(out) :: weights(:)
+      integer :: nCells, i
+      integer, pointer :: nEdgesOnCell(:), edgesOnCell(:,:)
+      real(RKIND), pointer :: dx(:), fdda_scale_min, fdda_scale_max, sphere_radius
+      real(RKIND), pointer :: xCell(:), yCell(:), zCell(:), latCell(:), lonCell(:)
+      real(RKIND), pointer :: config_fdda_mask_lon0, config_fdda_mask_lat0
+      real(RKIND), pointer :: config_fdda_mask_radius, config_fdda_mask_transition
+      real(RKIND), pointer :: config_fdda_mask_radius_x, config_fdda_mask_radius_y, config_fdda_mask_rotation
+      real(RKIND), pointer :: config_fdda_mask_lon_min, config_fdda_mask_lon_max
+      real(RKIND), pointer :: config_fdda_mask_lat_min, config_fdda_mask_lat_max
+      real(RKIND) :: dist_center, pi_rkind, lon0_rad, lat0_rad, lon_diff
+      real(RKIND) :: east_dist, north_dist, ellipse_radius_x, ellipse_radius_y
+      real(RKIND) :: box_lon_width, box_lon_center, box_lat_min, box_lat_max
+      real(RKIND) :: box_lat_center, box_half_width_x, box_half_width_y
+      real(RKIND) :: center_xyz(3), cell_xyz(3), spacing
+      logical, pointer :: on_a_sphere, config_fdda_region_mask
+      character(len=StrKIND), pointer :: config_fdda_mask_type
+      logical :: scaled
+      nCells = size(weights)
+      weights = 1.0_RKIND
+      call mpas_pool_get_config(configs, 'config_fdda_region_mask', config_fdda_region_mask)
+      call mpas_pool_get_config(configs, 'config_fdda_mask_type', config_fdda_mask_type)
+      scaled = config_fdda_region_mask .and. config_fdda_mask_type == 'scaled'
+      if (config_fdda_region_mask .and. .not. scaled) then
+         call mpas_pool_get_config(mesh, 'on_a_sphere', on_a_sphere)
+         if (.not. on_a_sphere) call fail('Geographic masks require a spherical mesh.')
+         call mpas_pool_get_config(mesh, 'sphere_radius', sphere_radius)
+         call mpas_pool_get_config(configs,'config_fdda_mask_lon0',config_fdda_mask_lon0)
+         call mpas_pool_get_config(configs,'config_fdda_mask_lat0',config_fdda_mask_lat0)
+         call mpas_pool_get_config(configs,'config_fdda_mask_radius',config_fdda_mask_radius)
+         call mpas_pool_get_config(configs,'config_fdda_mask_radius_x',config_fdda_mask_radius_x)
+         call mpas_pool_get_config(configs,'config_fdda_mask_radius_y',config_fdda_mask_radius_y)
+         call mpas_pool_get_config(configs,'config_fdda_mask_rotation',config_fdda_mask_rotation)
+         call mpas_pool_get_config(configs,'config_fdda_mask_lon_min',config_fdda_mask_lon_min)
+         call mpas_pool_get_config(configs,'config_fdda_mask_lon_max',config_fdda_mask_lon_max)
+         call mpas_pool_get_config(configs,'config_fdda_mask_lat_min',config_fdda_mask_lat_min)
+         call mpas_pool_get_config(configs,'config_fdda_mask_lat_max',config_fdda_mask_lat_max)
+         call mpas_pool_get_config(configs,'config_fdda_mask_transition',config_fdda_mask_transition)
+         call mpas_pool_get_array(mesh,'xCell',xCell)
+         call mpas_pool_get_array(mesh,'yCell',yCell)
+         call mpas_pool_get_array(mesh,'zCell',zCell)
+         call mpas_pool_get_array(mesh,'latCell',latCell)
+         call mpas_pool_get_array(mesh,'lonCell',lonCell)
 
-   if (scale_max <= scale_min) then
-      if (dx >= scale_max) then
+         pi_rkind = acos(-1.0_RKIND)
+         lon0_rad = config_fdda_mask_lon0 * pi_rkind / 180.0_RKIND
+         lat0_rad = config_fdda_mask_lat0 * pi_rkind / 180.0_RKIND
+
+         select case (trim(config_fdda_mask_type))
+            case ("circle")
+               center_xyz(1) = sphere_radius * cos(lat0_rad) * cos(lon0_rad)
+               center_xyz(2) = sphere_radius * cos(lat0_rad) * sin(lon0_rad)
+               center_xyz(3) = sphere_radius * sin(lat0_rad)
+
+               do i = 1, nCells
+                  cell_xyz(1) = xCell(i)
+                  cell_xyz(2) = yCell(i)
+                  cell_xyz(3) = zCell(i)
+                  dist_center = mpas_distance(cell_xyz, center_xyz, on_a_sphere)
+                  weights(i) = radial_taper_weight(dist_center, config_fdda_mask_radius, &
+                                                          config_fdda_mask_transition)
+               enddo
+
+            case ("ellipse")
+               ellipse_radius_x = config_fdda_mask_radius_x
+               ellipse_radius_y = config_fdda_mask_radius_y
+               if (ellipse_radius_x <= 0.0_RKIND) ellipse_radius_x = config_fdda_mask_radius
+               if (ellipse_radius_y <= 0.0_RKIND) ellipse_radius_y = config_fdda_mask_radius
+
+               do i = 1, nCells
+                  lon_diff = shortest_lon_diff_rad(lonCell(i), lon0_rad)
+                  east_dist = sphere_radius * cos(lat0_rad) * lon_diff
+                  north_dist = sphere_radius * (latCell(i) - lat0_rad)
+                  weights(i) = ellipse_taper_weight(east_dist, north_dist, &
+                       ellipse_radius_x, ellipse_radius_y, config_fdda_mask_rotation, &
+                       config_fdda_mask_transition)
+               enddo
+
+            case ("box")
+               box_lon_width = config_fdda_mask_lon_max - config_fdda_mask_lon_min
+               if (box_lon_width < 0.0_RKIND) box_lon_width = box_lon_width + 360.0_RKIND
+               if (box_lon_width <= 0.0_RKIND) box_lon_width = 360.0_RKIND
+               box_lon_center = wrap_lon_rad((config_fdda_mask_lon_min + 0.5_RKIND * box_lon_width) * &
+                    pi_rkind / 180.0_RKIND)
+               box_lon_width = box_lon_width * pi_rkind / 180.0_RKIND
+
+               box_lat_min = min(config_fdda_mask_lat_min, config_fdda_mask_lat_max) * pi_rkind / 180.0_RKIND
+               box_lat_max = max(config_fdda_mask_lat_min, config_fdda_mask_lat_max) * pi_rkind / 180.0_RKIND
+               box_lat_center = 0.5_RKIND * (box_lat_min + box_lat_max)
+               box_half_width_x = 0.5_RKIND * sphere_radius * abs(cos(box_lat_center)) * box_lon_width
+               box_half_width_y = 0.5_RKIND * sphere_radius * max(0.0_RKIND, box_lat_max - box_lat_min)
+
+               do i = 1, nCells
+                  lon_diff = shortest_lon_diff_rad(lonCell(i), box_lon_center)
+                  east_dist = sphere_radius * cos(box_lat_center) * lon_diff
+                  north_dist = sphere_radius * (latCell(i) - box_lat_center)
+                  weights(i) = box_taper_weight(east_dist, north_dist, &
+                       box_half_width_x, box_half_width_y, config_fdda_mask_transition)
+               enddo
+
+
+            case default
+               call fail('Unknown config_fdda_mask_type: '//trim(config_fdda_mask_type))
+         end select
+      end if
+      if (scaled .or. scheme == 'scaled') then
+         call mpas_pool_get_config(configs, 'config_fdda_scale_min', fdda_scale_min)
+         call mpas_pool_get_config(configs, 'config_fdda_scale_max', fdda_scale_max)
+         call mpas_pool_get_array(mesh, 'nEdgesOnCell', nEdgesOnCell)
+         call mpas_pool_get_array(mesh, 'edgesOnCell', edgesOnCell)
+         call mpas_pool_get_array(mesh, 'dcEdge', dx)
+         do i=1,nCells
+            ! Cell and edge indices are unrelated and both change with the decomposition.
+            spacing = sum(dx(edgesOnCell(1:nEdgesOnCell(i),i)))/real(nEdgesOnCell(i),RKIND)
+            weights(i) = weights(i)*resolution_taper_weight(spacing, fdda_scale_min, fdda_scale_max)
+         end do
+      end if
+   end subroutine
+
+   pure real(kind=RKIND) function resolution_taper_weight(dx, scale_min, scale_max)
+      implicit none
+      real(kind=RKIND), intent(in) :: dx, scale_min, scale_max
+
+      if (scale_max <= scale_min) then
+         if (dx >= scale_max) then
+            resolution_taper_weight = 1.0_RKIND
+         else
+            resolution_taper_weight = 0.0_RKIND
+         endif
+      else if (dx <= scale_min) then
+         resolution_taper_weight = 0.0_RKIND
+      else if (dx >= scale_max) then
          resolution_taper_weight = 1.0_RKIND
       else
-         resolution_taper_weight = 0.0_RKIND
+         resolution_taper_weight = (dx - scale_min) / (scale_max - scale_min)
       endif
-   else if (dx <= scale_min) then
-      resolution_taper_weight = 0.0_RKIND
-   else if (dx >= scale_max) then
-      resolution_taper_weight = 1.0_RKIND
-   else
-      resolution_taper_weight = (dx - scale_min) / (scale_max - scale_min)
-   endif
-end function resolution_taper_weight
+   end function resolution_taper_weight
 
 
-pure real(kind=RKIND) function radial_taper_weight(dist, radius_outer, transition_width)
-   implicit none
-   real(kind=RKIND), intent(in) :: dist, radius_outer, transition_width
-   real(kind=RKIND) :: radius_inner, pi_rkind
+   pure real(kind=RKIND) function radial_taper_weight(dist, radius_outer, transition_width)
+      implicit none
+      real(kind=RKIND), intent(in) :: dist, radius_outer, transition_width
+      real(kind=RKIND) :: radius_inner, pi_rkind
 
-   pi_rkind = acos(-1.0_RKIND)
-
-   if (transition_width <= 0.0_RKIND) then
-      if (dist <= radius_outer) then
-         radial_taper_weight = 1.0_RKIND
-      else
-         radial_taper_weight = 0.0_RKIND
-      endif
-      return
-   endif
-
-   radius_inner = max(0.0_RKIND, radius_outer - transition_width)
-
-   if (dist <= radius_inner) then
-      radial_taper_weight = 1.0_RKIND
-   else if (dist >= radius_outer) then
-      radial_taper_weight = 0.0_RKIND
-   else
-      radial_taper_weight = 0.5_RKIND * (1.0_RKIND + &
-           cos(pi_rkind * (dist - radius_inner) / transition_width))
-   endif
-end function radial_taper_weight
-
-
-pure real(kind=RKIND) function wrap_lon_rad(lon)
-   implicit none
-   real(kind=RKIND), intent(in) :: lon
-   real(kind=RKIND) :: pi_rkind
-
-   pi_rkind = acos(-1.0_RKIND)
-   wrap_lon_rad = modulo(lon + pi_rkind, 2.0_RKIND * pi_rkind) - pi_rkind
-end function wrap_lon_rad
-
-
-pure real(kind=RKIND) function shortest_lon_diff_rad(lon, lon0)
-   implicit none
-   real(kind=RKIND), intent(in) :: lon, lon0
-
-   shortest_lon_diff_rad = wrap_lon_rad(lon - lon0)
-end function shortest_lon_diff_rad
-
-
-pure real(kind=RKIND) function ellipse_taper_weight(east_dist, north_dist, radius_x, radius_y, &
-      rotation_deg, transition_width)
-   implicit none
-   real(kind=RKIND), intent(in) :: east_dist, north_dist, radius_x, radius_y
-   real(kind=RKIND), intent(in) :: rotation_deg, transition_width
-   real(kind=RKIND) :: angle, x_rot, y_rot, dist_center, unit_x, unit_y, radius_outer, pi_rkind
-
-   ellipse_taper_weight = 0.0_RKIND
-   if (radius_x <= 0.0_RKIND .or. radius_y <= 0.0_RKIND) return
-
-   pi_rkind = acos(-1.0_RKIND)
-   angle = rotation_deg * pi_rkind / 180.0_RKIND
-   x_rot = east_dist * cos(angle) + north_dist * sin(angle)
-   y_rot = -east_dist * sin(angle) + north_dist * cos(angle)
-   dist_center = sqrt(x_rot * x_rot + y_rot * y_rot)
-
-   if (dist_center <= 0.0_RKIND) then
-      ellipse_taper_weight = 1.0_RKIND
-      return
-   endif
-
-   unit_x = x_rot / dist_center
-   unit_y = y_rot / dist_center
-   radius_outer = 1.0_RKIND / sqrt((unit_x / radius_x)**2 + (unit_y / radius_y)**2)
-   ellipse_taper_weight = radial_taper_weight(dist_center, radius_outer, transition_width)
-end function ellipse_taper_weight
-
-
-pure real(kind=RKIND) function box_taper_weight(east_dist, north_dist, half_width_x, half_width_y, &
-      transition_width)
-   implicit none
-   real(kind=RKIND), intent(in) :: east_dist, north_dist, half_width_x, half_width_y, transition_width
-   real(kind=RKIND) :: dist_to_edge, transition, pi_rkind
-
-   box_taper_weight = 0.0_RKIND
-   if (half_width_x <= 0.0_RKIND .or. half_width_y <= 0.0_RKIND) return
-
-   dist_to_edge = min(half_width_x - abs(east_dist), half_width_y - abs(north_dist))
-   if (dist_to_edge < 0.0_RKIND) return
-   if (transition_width <= 0.0_RKIND) then
-      box_taper_weight = 1.0_RKIND
-      return
-   endif
-
-   transition = min(transition_width, min(half_width_x, half_width_y))
-   if (transition <= 0.0_RKIND .or. dist_to_edge >= transition) then
-      box_taper_weight = 1.0_RKIND
-   else
       pi_rkind = acos(-1.0_RKIND)
-      box_taper_weight = 0.5_RKIND * (1.0_RKIND - cos(pi_rkind * dist_to_edge / transition))
-   endif
-end function box_taper_weight
+
+      if (transition_width <= 0.0_RKIND) then
+         if (dist <= radius_outer) then
+            radial_taper_weight = 1.0_RKIND
+         else
+            radial_taper_weight = 0.0_RKIND
+         endif
+         return
+      endif
+
+      radius_inner = max(0.0_RKIND, radius_outer - transition_width)
+
+      if (dist <= radius_inner) then
+         radial_taper_weight = 1.0_RKIND
+      else if (dist >= radius_outer) then
+         radial_taper_weight = 0.0_RKIND
+      else
+         radial_taper_weight = 0.5_RKIND * (1.0_RKIND + &
+              cos(pi_rkind * (dist - radius_inner) / (radius_outer - radius_inner)))
+      endif
+   end function radial_taper_weight
 
 
-subroutine apply_region_mask_to_tendency(var2d, cell_mask, its, ite, kts, kte)
-   implicit none
-   integer, intent(in) :: its, ite, kts, kte
-   real(kind=RKIND), intent(inout) :: var2d(:,:)
-   real(kind=RKIND), intent(in)    :: cell_mask(:)
-   integer :: i, k
+   pure real(kind=RKIND) function wrap_lon_rad(lon)
+      implicit none
+      real(kind=RKIND), intent(in) :: lon
+      real(kind=RKIND) :: pi_rkind
 
-   do i = its, ite
-      do k = kts, kte
-         var2d(k,i) = var2d(k,i) * cell_mask(i)
-      end do
-   end do
-end subroutine apply_region_mask_to_tendency
+      pi_rkind = acos(-1.0_RKIND)
+      wrap_lon_rad = modulo(lon + pi_rkind, 2.0_RKIND * pi_rkind) - pi_rkind
+   end function wrap_lon_rad
 
 
+   pure real(kind=RKIND) function shortest_lon_diff_rad(lon, lon0)
+      implicit none
+      real(kind=RKIND), intent(in) :: lon, lon0
 
-subroutine apply_diffusion_based_filter(domain, exchange_halo_group, its, ite, kts, kte, dx_min, p_dfilter, n_steps, areacellmax, invAreaCell, nEdgesOnCell, &
-                        edgesOnCell, edgesOnCell_sign, dvEdge, invDcEdge, cellsOnEdge, &
-                        varfddaten, filtered, filtervar_prev, filtervar_curr, filtervar_next, laplacian_term, fdda_uv, fdda_t, fdda_q, &
-                        diffusion_filter_anisotropic)
-
-
-   ! use mpas_atm_halos, only: exchange_halo_group
-
-  implicit none
-
-  ! Subroutine Inputs
-  procedure (halo_exchange_routine) :: exchange_halo_group
-  integer, intent(in) :: its, ite, kts, kte, n_steps
-  real(RKIND), intent(in) :: dx_min
-  real(RKIND), intent(in) :: p_dfilter(:)
-  real(RKIND), intent(in) :: areacellmax
-  real(RKIND), intent(in) :: invAreaCell(:)
-  integer, intent(in) :: nEdgesOnCell(:)
-  integer, intent(in) :: edgesOnCell(:,:)
-  real, intent(in) :: edgesOnCell_sign(:,:)
-  real(RKIND), intent(in) :: dvEdge(:), invDcEdge(:)
-  integer, intent(in) :: cellsOnEdge(:,:)
-  logical, intent(in) :: fdda_uv, fdda_t, fdda_q, diffusion_filter_anisotropic
-  
-  ! Input/output
-  type(domain_type),intent(inout):: domain
-  real(RKIND), intent(inout) :: varfddaten(:,:),filtered(:,:), filtervar_prev(:,:), filtervar_curr(:,:), filtervar_next(:,:), laplacian_term(:,:)
-  
-  ! Local variables
-  integer :: i, k, filter_iCell, filter_iEdge, cell1, cell2, diffusion_step
-  real(RKIND) :: inv_s_max, kappacell, kappacell1, kappacell2, edge_sign
-
-  ! Initialization
-  filtered(:,:) = 0._RKIND
-  filtervar_prev(:,:) = 0._RKIND
-  filtervar_curr(:,:) = 0._RKIND
-  filtervar_next(:,:) = 0._RKIND
-  laplacian_term(:,:) = 0._RKIND
-
-  inv_s_max = (dx_min / 2.0_RKIND)**2.0 / 2.0_RKIND
-
-   !   ! Store initial varfddaten into filtervar_prev
-   !   do i = its, ite
-   !     do k = kts, kte
-   !       filtervar_prev(k,i) = varfddaten(k,i)
-   !     end do
-   !   end do
-
-  filtervar_prev(:,:) = varfddaten(:,:)
-
-  ! Compute the 2nd-order laplacian filter: filtervar_prev
-  laplacian_term(:,:) = 0._RKIND
-  if (diffusion_filter_anisotropic) then
-     do filter_iCell = its, ite
-        kappacell = 1.0_RKIND / areacellmax / invAreaCell(filter_iCell)
-        do i = 1, nEdgesOnCell(filter_iCell)
-           filter_iEdge = edgesOnCell(i, filter_iCell)
-           edge_sign = invAreaCell(filter_iCell) * edgesOnCell_sign(i, filter_iCell) * &
-              dvEdge(filter_iEdge) * invDcEdge(filter_iEdge) * kappacell
-           cell1 = cellsOnEdge(1, filter_iEdge)
-           cell2 = cellsOnEdge(2, filter_iEdge)
-           kappacell1 = 1.0_RKIND / areacellmax / invAreaCell(cell1)
-           kappacell2 = 1.0_RKIND / areacellmax / invAreaCell(cell2)
-           do k = kts, kte
-              laplacian_term(k, filter_iCell) = laplacian_term(k, filter_iCell) + &
-                 edge_sign * (filtervar_prev(k, cell2) - filtervar_prev(k, cell1)) + &
-                 (filtervar_prev(k, cell2) - filtervar_prev(k, cell1)) * invDcEdge(filter_iEdge) * &
-                 (kappacell2 - kappacell1) * invDcEdge(filter_iEdge)
-           end do
-        end do
-     end do
-  else
-     do filter_iCell = its, ite
-        do i = 1, nEdgesOnCell(filter_iCell)
-           filter_iEdge = edgesOnCell(i, filter_iCell)
-           edge_sign = invAreaCell(filter_iCell) * edgesOnCell_sign(i, filter_iCell) * &
-              dvEdge(filter_iEdge) * invDcEdge(filter_iEdge)
-           cell1 = cellsOnEdge(1, filter_iEdge)
-           cell2 = cellsOnEdge(2, filter_iEdge)
-           do k = kts, kte
-              laplacian_term(k, filter_iCell) = laplacian_term(k, filter_iCell) + &
-                 edge_sign * (filtervar_prev(k, cell2) - filtervar_prev(k, cell1))
-           end do
-        end do
-     end do
-  endif
-  
-  ! Update filtervar_curr and filtered
-  do i = its, ite
-   do k = kts, kte
-      filtervar_curr(k, i) = (-2.0_RKIND * laplacian_term(k, i) * inv_s_max - filtervar_prev(k, i))
-   end do
-end do
-
-do i = its, ite
-   do k = kts, kte
-      filtered(k, i) = p_dfilter(1) * filtervar_prev(k, i) + p_dfilter(2) * filtervar_curr(k, i)
-   end do
-end do
+      shortest_lon_diff_rad = wrap_lon_rad(lon - lon0)
+   end function shortest_lon_diff_rad
 
 
-! filtervar_prev(:,:) = varfddaten(:,:)
-!$OMP BARRIER
-   call exchange_halo_group(domain, 'physics:filtervar_curr')
-!$OMP BARRIER
+   pure real(kind=RKIND) function ellipse_taper_weight(east_dist, north_dist, radius_x, radius_y, &
+         rotation_deg, transition_width)
+      implicit none
+      real(kind=RKIND), intent(in) :: east_dist, north_dist, radius_x, radius_y
+      real(kind=RKIND), intent(in) :: rotation_deg, transition_width
+      real(kind=RKIND) :: angle, x_rot, y_rot, dist_center, unit_x, unit_y, radius_outer, pi_rkind
+
+      ellipse_taper_weight = 0.0_RKIND
+      if (radius_x <= 0.0_RKIND .or. radius_y <= 0.0_RKIND) return
+
+      pi_rkind = acos(-1.0_RKIND)
+      angle = rotation_deg * pi_rkind / 180.0_RKIND
+      x_rot = east_dist * cos(angle) + north_dist * sin(angle)
+      y_rot = -east_dist * sin(angle) + north_dist * cos(angle)
+      dist_center = sqrt(x_rot * x_rot + y_rot * y_rot)
+
+      if (dist_center <= 0.0_RKIND) then
+         ellipse_taper_weight = 1.0_RKIND
+         return
+      endif
+
+      unit_x = x_rot / dist_center
+      unit_y = y_rot / dist_center
+      radius_outer = 1.0_RKIND / sqrt((unit_x / radius_x)**2 + (unit_y / radius_y)**2)
+      ellipse_taper_weight = radial_taper_weight(dist_center, radius_outer, transition_width)
+   end function ellipse_taper_weight
 
 
-! Diffusion steps
-do diffusion_step = 3, n_steps + 1
-   
-   laplacian_term(:,:) = 0._RKIND
+   pure real(kind=RKIND) function box_taper_weight(east_dist, north_dist, half_width_x, half_width_y, &
+         transition_width)
+      implicit none
+      real(kind=RKIND), intent(in) :: east_dist, north_dist, half_width_x, half_width_y, transition_width
+      real(kind=RKIND) :: dist_to_edge, transition, pi_rkind
 
-   if (diffusion_filter_anisotropic) then
-      do filter_iCell = its, ite
-         kappacell = 1.0_RKIND / areacellmax / invAreaCell(filter_iCell)
-         do i = 1, nEdgesOnCell(filter_iCell)
-            filter_iEdge = edgesOnCell(i, filter_iCell)
-            edge_sign = invAreaCell(filter_iCell) * edgesOnCell_sign(i, filter_iCell) * &
-               dvEdge(filter_iEdge) * invDcEdge(filter_iEdge) * kappacell
-            cell1 = cellsOnEdge(1, filter_iEdge)
-            cell2 = cellsOnEdge(2, filter_iEdge)
-            kappacell1 = 1.0_RKIND / areacellmax / invAreaCell(cell1)
-            kappacell2 = 1.0_RKIND / areacellmax / invAreaCell(cell2)
-            do k = kts, kte
-               laplacian_term(k, filter_iCell) = laplacian_term(k, filter_iCell) + &
-                  edge_sign * (filtervar_curr(k, cell2) - filtervar_curr(k, cell1)) + &
-                  (filtervar_curr(k, cell2) - filtervar_curr(k, cell1)) * invDcEdge(filter_iEdge) * &
-                  (kappacell2 - kappacell1) * invDcEdge(filter_iEdge)
-            end do
-         end do
-      end do
-   else
-      do filter_iCell = its, ite
-         do i = 1, nEdgesOnCell(filter_iCell)
-            filter_iEdge = edgesOnCell(i, filter_iCell)
-            edge_sign = invAreaCell(filter_iCell) * edgesOnCell_sign(i, filter_iCell) * &
-               dvEdge(filter_iEdge) * invDcEdge(filter_iEdge)
-            cell1 = cellsOnEdge(1, filter_iEdge)
-            cell2 = cellsOnEdge(2, filter_iEdge)
-            do k = kts, kte
-               laplacian_term(k, filter_iCell) = laplacian_term(k, filter_iCell) + &
-                  edge_sign * (filtervar_curr(k, cell2) - filtervar_curr(k, cell1))
-            end do
-         end do
-      end do
-   endif
+      box_taper_weight = 0.0_RKIND
+      if (half_width_x <= 0.0_RKIND .or. half_width_y <= 0.0_RKIND) return
 
+      dist_to_edge = min(half_width_x - abs(east_dist), half_width_y - abs(north_dist))
+      if (dist_to_edge < 0.0_RKIND) return
+      if (transition_width <= 0.0_RKIND) then
+         box_taper_weight = 1.0_RKIND
+         return
+      endif
 
+      transition = min(transition_width, min(half_width_x, half_width_y))
+      if (transition <= 0.0_RKIND .or. dist_to_edge >= transition) then
+         box_taper_weight = 1.0_RKIND
+      else
+         pi_rkind = acos(-1.0_RKIND)
+         box_taper_weight = 0.5_RKIND * (1.0_RKIND - cos(pi_rkind * dist_to_edge / transition))
+      endif
+   end function box_taper_weight
 
-   do i = its, ite
-      do k = kts, kte
-         filtervar_next(k, i) = 2.0_RKIND * (-2.0_RKIND * laplacian_term(k, i) * inv_s_max - filtervar_curr(k, i)) - filtervar_prev(k, i)
-         filtered(k, i) = filtered(k, i) + p_dfilter(diffusion_step) * filtervar_next(k, i)
-         ! filtervar_prev(k, i) = filtervar_curr(k, i)
-         ! filtervar_curr(k, i) = filtervar_next(k, i)
-      end do
-   end do   
-
-   filtervar_prev(:, :) = filtervar_curr(:, :)
-   filtervar_curr(:, :) = filtervar_next(:, :)
-   
-   !$OMP BARRIER
-      call exchange_halo_group(domain, 'physics:filtervar_curr')
-   !$OMP BARRIER
-   
-
-   
-end do
-
-
-
-  ! Deallocate arrays
-!   deallocate(filtered, filtervar_prev, filtervar_curr, filtervar_next, laplacian_term)
-
-end subroutine apply_diffusion_based_filter
-
-
-
-!==================================================================================================
- end module mpas_atmphys_fdda
-!==================================================================================================
+end module mpas_atmphys_fdda

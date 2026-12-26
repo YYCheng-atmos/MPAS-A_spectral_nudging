@@ -466,8 +466,8 @@
                      possible_values="`off', `analysis', `scaled'"/>
 
                 <nml_option name="config_fdda_int" type="real" default_value="21600."
-                     units="-"
-                     description="config_fdda_int"/>
+                     units="s"
+                     description="Forcing time interval in seconds, matching the fdda input stream"/>
 
                 <nml_option name="config_fdda_scale_min" type="real" default_value="0."
                      units="-"
@@ -488,12 +488,12 @@
 
                 <nml_option name="config_fdda_t_in_pbl" type="logical" default_value="true"
                      units="-"
-                     description="If config_fdda_t = .true., nudge potential temperature in PBL?"
+                     description="Legacy PBL switch for conventional runs only. LES uses the AGL ramp."
                      possible_values=".true. or .false."/>
 
                 <nml_option name="config_fdda_t_min_layer" type="integer" default_value="0"
                      units="-"
-                     description="If config_fdda_t = .true., lowest layer to nudge potential temperature,"/>
+                     description="Number of lowest layers excluded from potential temperature nudging"/>
 
                 <nml_option name="config_fdda_t_max_layer" type="integer" default_value="0"
                      units="-"
@@ -510,12 +510,12 @@
 
                 <nml_option name="config_fdda_q_in_pbl" type="logical" default_value="true"
                      units="-"
-                     description="If config_fdda_q = .true., nudge water vapor missing ratio in PBL?"
+                     description="Legacy PBL switch for conventional runs only. LES uses the AGL ramp."
                      possible_values=".true. or .false."/>
                
                 <nml_option name="config_fdda_q_min_layer" type="integer" default_value="0"
                      units="-"
-                     description="If config_fdda_q = .true., lowest layer to nudge water vapor mixing ratio"/>
+                     description="Number of lowest layers excluded from water vapor mixing ratio nudging"/>
 
                 <nml_option name="config_fdda_q_max_layer" type="integer" default_value="0"
                      units="-"
@@ -532,15 +532,43 @@
 
                 <nml_option name="config_fdda_uv_in_pbl" type="logical" default_value="true"
                      units="-"
-                     description="If config_fdda_uv = .true., nudge wind in PBL?"/>
+                     description="Legacy PBL switch for conventional runs only. LES uses the AGL ramp."/>
 
                 <nml_option name="config_fdda_uv_min_layer" type="integer" default_value="0"
                      units="-"
-                     description="If config_fdda_uv = .true., lowest layer to nudge wind,"/>
+                     description="Number of lowest layers excluded from wind nudging"/>
 
                 <nml_option name="config_fdda_uv_max_layer" type="integer" default_value="0"
                      units="-"
                      description="If config_fdda_uv = .true., highest layer to nudge wind; 0 applies no upper limit"/>
+
+                <nml_option name="config_fdda_horizontal_mean" type="logical" default_value="false"
+                     units="-"
+                     description="Use the global area-weighted horizontal mean error per model layer instead of local or diffusion-filtered forcing"/>
+
+                <nml_option name="config_fdda_uv_z_start" type="real" default_value="0."
+                     units="m"
+                     description="Height AGL where the vertical cosine ramp begins for uv. Both heights zero disable the ramp."/>
+
+                <nml_option name="config_fdda_uv_z_full" type="real" default_value="0."
+                     units="m"
+                     description="Height AGL where the ramp reaches full strength for uv. Both heights zero disable the ramp."/>
+
+                <nml_option name="config_fdda_t_z_start" type="real" default_value="0."
+                     units="m"
+                     description="Height AGL where the vertical cosine ramp begins for t. Both heights zero disable the ramp."/>
+
+                <nml_option name="config_fdda_t_z_full" type="real" default_value="0."
+                     units="m"
+                     description="Height AGL where the ramp reaches full strength for t. Both heights zero disable the ramp."/>
+
+                <nml_option name="config_fdda_q_z_start" type="real" default_value="0."
+                     units="m"
+                     description="Height AGL where the vertical cosine ramp begins for q. Both heights zero disable the ramp."/>
+
+                <nml_option name="config_fdda_q_z_full" type="real" default_value="0."
+                     units="m"
+                     description="Height AGL where the ramp reaches full strength for q. Both heights zero disable the ramp."/>
 
                 <nml_option name="config_nudging_with_spatial_filter" type="logical" default_value="false"
                      units="-"
@@ -549,7 +577,7 @@
 
                 <nml_option name="config_gaussian_filter" type="logical" default_value="false"
                      units="-"
-                     description="If config_gaussian_filter = .true., apply filter from weight files"
+                     description="Retired direct convolution. Leave false and select the gaussian diffusion kernel."
                      possible_values=".true. or .false."/>
 
                 <nml_option name="config_diffusion_filter" type="logical" default_value="false"
@@ -559,33 +587,33 @@
 
                 <nml_option name="config_fdda_diffusion_anisotropic" type="logical" default_value="false"
                      units="-"
-                     description="If true, use area-scaled anisotropic Laplacian in the FDDA diffusion-based filter; otherwise use the default isotropic Laplacian"
+                     description="Use a conservative variable-coefficient Laplacian with area scaling on edges"
                      possible_values=".true. or .false."/>
                
                 <nml_option name="sigma_gaussianfilter" type="real" default_value="200000"
                      units="m"
-                     description="gaussian filter sigma applied over spatial"/>
+                     description="Deprecated, unused. The diffusion scale L is sqrt(12) times Gaussian sigma."/>
                
                 <nml_option name="config_filter_scale" type="real" default_value="200000"
                      units="m"
-                     description="filter scale used for diffusion-based filter from GCM-filter"/>
+                     description="Diffusion length L in metres. Gaussian response is exp(-L^2 k^2 / 24)."/>
                
-                <nml_option name="config_dx_min" type="real" default_value="92000"
+                <nml_option name="config_dx_min" type="real" default_value="0."
                      units="m"
-                     description="minimum mesh spacing used for diffusion-based filter from GCM-filter"/>
+                     description="Spacing in metres for the spectral bound. Zero derives the bound from the mesh."/>
 
                 <nml_option name="config_n_steps" type="integer" default_value="0"
                      units="-"
-                     description="n_steps used for diffusion-based filter from GCM-filter"/>
+                     description="Polynomial degree for diffusion filtering. Specify at least 3 and check the logged response."/>
 
                 <nml_option name="config_filter_shape" type="character" default_value="off"
                      units="-"
                      description="filter shape used for diffusion-based filter from GCM-filter"
                      possible_values="`gaussian', `taper'"/>
 
-                <nml_option name="config_areacellmax" type="real" default_value="9126471680.0"
-                     units="-"
-                     description="maximum AreaCell from GCM-filter"/>
+                <nml_option name="config_areacellmax" type="real" default_value="0."
+                     units="m^2"
+                     description="Area normalization for variable diffusivity. Zero uses the global maximum areaCell."/>
 
                 <nml_option name="config_fdda_region_mask" type="logical" default_value="false"
                      units="-"
@@ -1085,10 +1113,6 @@
 			<var name="rqvfddaten"/>
 			<var name="rufddaten"/>
 			<var name="rvfddaten"/>
-			<var name="filtervar_prev"/>
-			<var name="filtervar_curr"/>
-			<var name="filtervar_next"/>
-			<var name="laplacian_term"/>
 			<var name="th_fdda_old"/>
 			<var name="qv_fdda_old"/>
 			<var name="u_fdda_old"/>
@@ -3790,7 +3814,6 @@
                 <var name="filtervar_prev"   type="real"  dimensions="nVertLevels nCells Time" default_value="0.0"/>
                 <var name="filtervar_curr"   type="real"  dimensions="nVertLevels nCells Time" default_value="0.0"/>
                 <var name="filtervar_next"   type="real"  dimensions="nVertLevels nCells Time" default_value="0.0"/>
-                <var name="laplacian_term"   type="real"  dimensions="nVertLevels nCells Time" default_value="0.0"/>
                 <var name="filtered"         type="real"  dimensions="nVertLevels nCells Time" default_value="0.0"/>
 
                 <!-- ================================================================================================== -->

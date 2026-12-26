@@ -25,6 +25,7 @@ set(ATMOSPHERE_CORE_PHYSICS_SOURCES
     mpas_atmphys_update_surface.F
     mpas_atmphys_utilities.F
     diffusion_filter_coefficients.F
+    mpas_atmphys_diffusion.F
     mpas_atmphys_fdda.F
     mpas_atmphys_driver.F
     mpas_atmphys_driver_convection.F

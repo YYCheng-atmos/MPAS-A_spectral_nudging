@@ -12,6 +12,9 @@ module atm_core
    use mpas_dmpar
    use mpas_log, only : mpas_log_write, mpas_log_info
    use mpas_io_units, only : mpas_new_unit, mpas_release_unit
+#ifdef DO_PHYSICS
+   use mpas_atmphys_fdda, only: guard_fdda_input, apply_fdda
+#endif
 
    ! Provides definition of halo_exchange_routine
 #include "mpas_halo_interface.inc"
@@ -134,7 +137,14 @@ module atm_core
       call mpas_log_write('Reading initial state from '''//trim(init_stream_name)//''' stream')
 
       call mpas_dmpar_get_time(input_start_time)
+#ifdef DO_PHYSICS
+      if (config_do_restart) call guard_fdda_input(domain, restart=.true., before_read=.true.)
+#endif
       call MPAS_stream_mgr_read(domain % streamManager, streamID=trim(init_stream_name), ierr=ierr)
+#ifdef DO_PHYSICS
+      if (config_do_restart .and. ierr == MPAS_STREAM_MGR_NOERR) &
+         call guard_fdda_input(domain, restart=.true., before_read=.false.)
+#endif
       call mpas_dmpar_get_time(input_stop_time)
       call mpas_timer_stop('read_ICs')
 
@@ -407,7 +417,7 @@ module atm_core
       integer, pointer :: nCells_ptr, nEdges_ptr, nVertices_ptr, nVertLevels_ptr, nEdgesSolve
       integer :: nCells, nEdges, nVertices, nVertLevels
       integer :: thread
-      character(len=StrKIND), pointer :: mminlu
+      character(len=StrKIND), pointer :: mminlu, fdda_scheme
 
       integer, pointer :: nThreads
       integer, dimension(:), pointer :: cellThreadStart, cellThreadEnd
@@ -593,6 +603,11 @@ module atm_core
          !initialization of all physics:
          call physics_init(dminfo, stream_manager, clock, block % configs, mesh, diag, tend, tend_physics, state, 1, &
                            diag_physics, diag_physics_noahmp, ngw_input, atm_input, sfc_input, output_noahmp)
+      else if (on_a_sphere) then
+         ! With the physics suite off the grid still needs the wind basis
+         ! for projecting FDDA accelerations to edge normals.
+         call mpas_pool_get_config(block % configs, 'config_fdda_scheme', fdda_scheme)
+         if (fdda_scheme /= 'off') call init_dirs_forphys(mesh)
       endif
 #endif
    
@@ -644,7 +659,7 @@ module atm_core
       integer :: iounit
 
       integer :: stream_dir
-      character(len=StrKIND) :: input_stream, read_time
+      character(len=StrKIND) :: input_stream, read_time, fdda_stamp
 
       type (mpas_pool_type), pointer :: state, diag, mesh, diag_physics, tend, tend_physics
 
@@ -750,6 +765,7 @@ module atm_core
 
       ! During integration, time level 1 stores the model state at the beginning of the
       !   time step, and time level 2 stores the state advanced dt in time by timestep(...)
+      fdda_stamp = ''
       itimestep = 1
       do while (.not. mpas_is_clock_stop_time(clock))
 
@@ -791,8 +807,16 @@ module atm_core
                                                   direction=MPAS_STREAM_INPUT, ierr=ierr)) then
                   call mpas_timer_start('stream_input')
                   call mpas_dmpar_get_time(input_start_time)
+#ifdef DO_PHYSICS
+                  if (trim(input_stream) == 'fdda') call guard_fdda_input(domain, restart=.false., before_read=.true.)
+#endif
                   call MPAS_stream_mgr_read(domain % streamManager, streamID=input_stream, whence=MPAS_STREAM_LATEST_BEFORE, &
                                             actualWhen=read_time, ierr=ierr)
+#ifdef DO_PHYSICS
+                  if (trim(input_stream) == 'fdda' .and. ierr == MPAS_STREAM_MGR_NOERR) &
+                     call guard_fdda_input(domain, restart=.false., before_read=.false.)
+#endif
+                  if (trim(input_stream) == 'fdda') fdda_stamp = read_time
                   call mpas_dmpar_get_time(input_stop_time)
                   call mpas_timer_stop('stream_input')
                   if (ierr /= MPAS_STREAM_MGR_NOERR) then
@@ -813,7 +837,7 @@ module atm_core
 
          call mpas_timer_start("time integration")
          call mpas_dmpar_get_time(integ_start_time)
-         call atm_do_timestep(domain, dt, itimestep)
+         call atm_do_timestep(domain, dt, itimestep, fdda_stamp)
          call mpas_dmpar_get_time(integ_stop_time)
          call mpas_timer_stop("time integration")   
          call mpas_log_write(' Timing for integration step: $r s', realArgs=(/real(integ_stop_time - integ_start_time, kind=RKIND)/))
@@ -990,7 +1014,7 @@ module atm_core
    end subroutine atm_reset_diagnostics
 
 
-   subroutine atm_do_timestep(domain, dt, itimestep)
+   subroutine atm_do_timestep(domain, dt, itimestep, fdda_stamp)
    
       use mpas_timekeeping
       use mpas_kind_types
@@ -1011,6 +1035,7 @@ module atm_core
       type (domain_type), intent(inout) :: domain 
       real (kind=RKIND), intent(in) :: dt
       integer, intent(in) :: itimestep
+      character(len=*), intent(in) :: fdda_stamp
       
       type (MPAS_Time_Type) :: startTime, currTime
       type (MPAS_TimeInterval_Type) :: xtimeTime
@@ -1033,8 +1058,12 @@ module atm_core
       !proceed with physics if moist_physics is set to true:
       if(moist_physics) then
          call physics_timetracker(domain,dt,clock,itimestep,xtime_s)
-         call physics_driver(domain,itimestep,xtime_s,exchange_halo_group)
+         call physics_driver(domain,itimestep,xtime_s)
       endif
+
+      ! FDDA also runs for an LES without conventional parameterizations.
+      ! The MPI-funneled thread owns the exchange sequence for the whole block.
+      call apply_fdda(domain, exchange_halo_group, fdda_stamp, itimestep)
 #endif
 
 #ifdef DO_CHEMISTRY
